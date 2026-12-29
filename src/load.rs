@@ -45,6 +45,39 @@ const RATE_BACKLOG: Duration = Duration::from_secs(1);
 /// `Control::busy` entry of a shard that hasn't measured yet
 const BUSY_UNKNOWN: u8 = u8::MAX;
 
+/// How `--rate` spaces arrivals: evenly (`uniform`) or with exponential
+/// inter-arrival times (`poisson`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Distribution {
+    #[default]
+    Uniform,
+    Poisson,
+}
+
+impl std::str::FromStr for Distribution {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "uniform" => Ok(Self::Uniform),
+            "poisson" => Ok(Self::Poisson),
+            other => Err(format!(
+                "{other:?} is not a distribution: expected \"uniform\" or \"poisson\""
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for Distribution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Uniform => f.write_str("uniform"),
+            Self::Poisson => f.write_str("poisson"),
+        }
+    }
+}
+
 /// How long a run lasts
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plan {
@@ -195,6 +228,8 @@ impl From<Sender> for Senders {
 pub struct LoadHandle {
     rx: mpsc::UnboundedReceiver<Report>,
     control: Arc<Control>,
+    /// `--requests-csv`: every result taken is written here too
+    log: Option<Box<crate::request_log::RequestLog>>,
 }
 
 impl LoadHandle {
@@ -208,6 +243,9 @@ impl LoadHandle {
     /// waits on the same thread (a stop, a snapshot, the screen) gets its
     /// turn even if results come faster than they're recorded.
     pub fn drain(&mut self, mut each: impl FnMut(ResponseStats)) -> bool {
+        if self.log.is_some() {
+            return self.drain_logged(each);
+        }
         for _ in 0..DRAIN_AT_ONCE {
             match self.rx.try_recv() {
                 Ok(report) => each(report.into()),
@@ -218,15 +256,71 @@ impl LoadHandle {
         true
     }
 
+    /// `drain`, each result written to the `--requests-csv` log as well
+    fn drain_logged(&mut self, mut each: impl FnMut(ResponseStats)) -> bool {
+        let at = self.control.clock.elapsed();
+        for _ in 0..DRAIN_AT_ONCE {
+            let taken = self.rx.try_recv();
+            match self.logged(taken, at) {
+                Ok(stats) => each(stats),
+                Err(mpsc::error::TryRecvError::Empty) => return true,
+                Err(mpsc::error::TryRecvError::Disconnected) => return false,
+            }
+        }
+        true
+    }
+
+    /// A result taken, written to the log when there is one, `at` on the
+    /// load's clock; the log is flushed once the last was taken
+    fn logged<E>(&mut self, taken: Result<Report, E>, at: Duration) -> Result<ResponseStats, E> {
+        let Some(log) = &mut self.log else {
+            return taken.map(ResponseStats::from);
+        };
+        match taken {
+            Ok(report) => {
+                let started = report.started();
+                let stats = ResponseStats::from(report);
+                log.write(
+                    &stats,
+                    started.unwrap_or_else(|| at.saturating_sub(stats.duration)),
+                );
+                Ok(stats)
+            }
+            Err(e) => {
+                log.flush();
+                Err(e)
+            }
+        }
+    }
+
     /// The next result, when it comes; None once the run is over and the
     /// last result was taken
     pub async fn recv(&mut self) -> Option<ResponseStats> {
-        self.rx.recv().await.map(ResponseStats::from)
+        let taken = self.rx.recv().await.ok_or(());
+        let at = self.control.clock.elapsed();
+        self.logged(taken, at).ok()
     }
 
     /// The next result if one is waiting
     pub fn try_recv(&mut self) -> Result<ResponseStats, mpsc::error::TryRecvError> {
-        self.rx.try_recv().map(ResponseStats::from)
+        let taken = self.rx.try_recv();
+        let at = self.control.clock.elapsed();
+        self.logged(taken, at)
+    }
+
+    /// `--requests-csv`: write every request from now on to `path`, a
+    /// line each, `names` naming the endpoints or steps by their number.
+    /// Workers then say when each request went out.
+    pub fn log_requests(
+        &mut self,
+        path: &std::path::Path,
+        names: Vec<String>,
+    ) -> std::io::Result<()> {
+        let log =
+            crate::request_log::RequestLog::create(path, self.control.clock.elapsed(), names)?;
+        self.log = Some(Box::new(log));
+        self.control.stamp.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Stop sending and cancel in-flight requests
@@ -386,6 +480,79 @@ impl LoadHandle {
         c.interval_ns.store(interval, Ordering::Relaxed);
     }
 
+    /// `--distribution`: uniform (evenly spaced) or poisson (exponential
+    /// inter-arrival times) for `--rate` pacing
+    pub fn set_distribution(&self, dist: Distribution) {
+        self.control
+            .poisson
+            .store(matches!(dist, Distribution::Poisson), Ordering::Relaxed);
+    }
+
+    /// `--stages`: drive concurrency or arrival rate along a multi-stage
+    /// profile until the run ends
+    pub fn set_stages(
+        &self,
+        stages: Vec<crate::stages::Stage>,
+        initial_concurrency: u32,
+        initial_rate: Option<f64>,
+    ) {
+        if stages.is_empty() {
+            return;
+        }
+        let is_rate = crate::stages::is_rate_profile(&stages);
+        let initial = if is_rate {
+            initial_rate.unwrap_or(0.0)
+        } else {
+            initial_concurrency as f64
+        };
+        let control = self.control.clone();
+        std::thread::Builder::new()
+            .name("pepe-stages".into())
+            .spawn(move || {
+                let mut elapsed = Duration::ZERO;
+                let mut last = Instant::now();
+                let tick = Duration::from_millis(200);
+                while !control.over() {
+                    let now = Instant::now();
+                    let dt = now.saturating_duration_since(last);
+                    last = now;
+                    if !control.paused.load(Ordering::Relaxed) && !control.warming() {
+                        elapsed += dt;
+                        let val = crate::stages::target_at(&stages, initial, elapsed);
+                        if is_rate {
+                            let rate = if val <= 0.0 {
+                                Some(crate::guard::MIN_RATE)
+                            } else {
+                                Some(val)
+                            };
+                            let most = crate::guard::held().and_then(|g| g.max_rate);
+                            let capped = match (rate, most) {
+                                (Some(r), Some(max)) => Some(r.min(max)),
+                                (r, _) => r,
+                            };
+                            let interval = capped.filter(|r| r.is_finite()).map_or(0, |r| {
+                                (1e9 / r.max(crate::guard::MIN_RATE)).max(1.0) as u64
+                            });
+                            control.interval_ns.store(interval, Ordering::Relaxed);
+                        } else {
+                            let target = (val.round() as usize).max(1);
+                            let most = crate::guard::held()
+                                .and_then(|g| g.max_concurrency)
+                                .map_or(MAX_CONCURRENCY, |max| {
+                                    (max as usize).clamp(1, MAX_CONCURRENCY)
+                                });
+                            control
+                                .concurrency
+                                .store(target.clamp(1, most), Ordering::Relaxed);
+                            control.changed.notify_waiters();
+                        }
+                    }
+                    std::thread::sleep(tick);
+                }
+            })
+            .ok();
+    }
+
     /// The rate asked for, in requests per second
     pub fn rate(&self) -> Option<f64> {
         match self.control.interval_ns.load(Ordering::Relaxed) {
@@ -448,6 +615,30 @@ enum Report {
         waited_us: u32,
     },
     Full(Box<ResponseStats>),
+    /// `--requests-csv`: the whole record, and when its request went out
+    /// on the load's clock
+    Timed(Box<ResponseStats>, Duration),
+}
+
+impl Report {
+    /// A result of a run that keeps every request (`--requests-csv`), and
+    /// when its request went out; the plain record otherwise
+    fn of(stats: ResponseStats, control: &Control) -> Self {
+        // A load of a flag no one set, and nothing more, on the hot path
+        if !control.stamp.load(Ordering::Relaxed) {
+            return stats.into();
+        }
+        let started = control.clock.elapsed().saturating_sub(stats.duration);
+        Self::Timed(Box::new(stats), started)
+    }
+
+    /// When its request went out, if it says
+    fn started(&self) -> Option<Duration> {
+        match self {
+            Self::Timed(_, started) => Some(*started),
+            _ => None,
+        }
+    }
 }
 
 impl From<ResponseStats> for Report {
@@ -458,7 +649,8 @@ impl From<ResponseStats> for Report {
             && stats.error_message.is_none()
             && stats.detail.is_none()
             && stats.request_id.is_none()
-            && stats.server_timing.is_none();
+            && stats.server_timing.is_none()
+            && stats.sse.is_none();
         match (plain, stats.status_code, stats.ttfb) {
             (true, Some(status), Some(ttfb)) => Self::Plain {
                 duration: stats.duration.as_nanos() as u64,
@@ -481,7 +673,7 @@ impl From<ResponseStats> for Report {
 impl From<Report> for ResponseStats {
     fn from(report: Report) -> Self {
         match report {
-            Report::Full(stats) => *stats,
+            Report::Full(stats) | Report::Timed(stats, _) => *stats,
             Report::Plain {
                 duration,
                 ttfb,
@@ -552,6 +744,12 @@ struct Control {
     next_slot_ns: AtomicU64,
     /// Scheduled starts skipped because the run fell too far behind
     missed: AtomicU64,
+    /// `--distribution poisson`: exponential inter-arrival times under `--rate`
+    poisson: AtomicBool,
+    /// Lock-free xorshift64* state for Poisson inter-arrival sampling
+    rng: AtomicU64,
+    /// `--requests-csv`: each result says when its request went out
+    stamp: AtomicBool,
 }
 
 impl Control {
@@ -589,6 +787,15 @@ impl Control {
             interval_ns: AtomicU64::new(0),
             next_slot_ns: AtomicU64::new(0),
             missed: AtomicU64::new(0),
+            poisson: AtomicBool::new(false),
+            rng: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9e37_79b9_7f4a_7c15)
+                    | 1,
+            ),
+            stamp: AtomicBool::new(false),
         }
     }
 
@@ -700,13 +907,41 @@ impl Control {
     /// carry the rate, and a burst of the backlog would say nothing true.
     /// The slot taken comes back as how long to wait for it and how late
     /// it already is, one of them zero.
+    fn next_step(&self, mean_ns: u64) -> u64 {
+        if !self.poisson.load(Ordering::Relaxed) {
+            return mean_ns;
+        }
+        // Lock-free xorshift64* mapped to U in (0, 1] -> -ln(U) * mean_ns
+        let mut x = self.rng.load(Ordering::Relaxed);
+        loop {
+            let mut next = x;
+            next ^= next >> 12;
+            next ^= next << 25;
+            next ^= next >> 27;
+            match self
+                .rng
+                .compare_exchange_weak(x, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    let bits = next.wrapping_mul(0x2545_f491_4f6c_dd1d);
+                    // Map top 53 bits to (0.0, 1.0] so ln() is always finite
+                    let u = ((bits >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
+                    let exp = (-u.ln() * mean_ns as f64).round() as u64;
+                    return exp.clamp(1, mean_ns.saturating_mul(20).max(1));
+                }
+                Err(cur) => x = cur,
+            }
+        }
+    }
+
     fn pace(&self) -> Option<Slot> {
         let interval = self.interval_ns.load(Ordering::Relaxed);
         if interval == 0 {
             return None;
         }
         let now = self.now_ns();
-        let slot = self.next_slot_ns.fetch_add(interval, Ordering::Relaxed);
+        let step = self.next_step(interval);
+        let slot = self.next_slot_ns.fetch_add(step, Ordering::Relaxed);
         if slot > now {
             return Some(Slot {
                 wait: Duration::from_nanos(slot - now),
@@ -1059,6 +1294,10 @@ struct Shared {
     flow: Option<Flow>,
     /// The targets the direct path sends, made ready for it
     routes: direct::Routes,
+    /// `--sse`: measure SSE / streaming event timing
+    sse: bool,
+    /// `--assert`: response body assertions checked on every completed response
+    assertions: Arc<Vec<crate::assert::Assertion>>,
 }
 
 /// Load one request
@@ -1130,6 +1369,8 @@ fn start_shared(
         Some(setup) => direct::Routes::new(setup, targets.iter().map(|t| (&t.request, &t.headers))),
         None => direct::Routes::none(targets.len()),
     };
+    let sse = clients[0].sse();
+    let assertions = clients[0].assertions();
     let shared = Arc::new(Shared {
         routes,
         schedule: Schedule::new(&targets),
@@ -1139,6 +1380,8 @@ fn start_shared(
         previews,
         details: DetailBudget::new(),
         flow,
+        sse,
+        assertions,
     });
     let mut dormant = Vec::new();
     for (index, sender) in clients.into_iter().enumerate() {
@@ -1161,7 +1404,11 @@ fn start_shared(
     }
     // Only the shards hold senders now, so the channel closes when they end
     drop(tx);
-    LoadHandle { rx, control }
+    LoadHandle {
+        rx,
+        control,
+        log: None,
+    }
 }
 
 /// One load thread: its client and its share of the workers
@@ -1364,7 +1611,7 @@ async fn worker(shard: Arc<Shard>, slot: usize) {
         let mut stats = send_one(&shard, &mut lines, &mut failure_bodies).await;
         stats.warmup = warmup;
         stats.waited = slot.map(|s| s.late);
-        if shard.tx.send(stats.into()).is_err() {
+        if shard.tx.send(Report::of(stats, &shard.control)).is_err() {
             break;
         }
     }
@@ -1434,7 +1681,7 @@ async fn flow_worker(shard: Arc<Shard>, slot: usize) {
             // A chain begun in the warm-up is the warm-up's, every step of it
             stats.warmup = warmup;
             stats.waited = slot.map(|s| s.late);
-            if shard.tx.send(stats.into()).is_err() {
+            if shard.tx.send(Report::of(stats, &shard.control)).is_err() {
                 break 'chains;
             }
             if !ok {
@@ -1477,11 +1724,12 @@ async fn send_step(
         stats.fail_step(why.message);
         return (stats, false);
     }
-    let body_cap = if step.captures.is_empty() {
-        0
-    } else {
-        crate::flow::BODY_CAP
-    };
+    let body_cap =
+        if step.captures.is_empty() && step.assertions.is_empty() && shared.assertions.is_empty() {
+            0
+        } else {
+            crate::flow::BODY_CAP
+        };
     let start = Instant::now();
     let direct = shard.sender.direct.as_deref().and_then(|setup| {
         let body = request
@@ -1498,24 +1746,34 @@ async fn send_step(
         )?;
         Some((setup, route))
     });
-    let (mut stats, kept) = match direct {
-        Some((setup, route)) => match lines.send(setup, &route, start, None).await {
-            Ok(direct::Sent::Redirected { status, location }) => {
+    let (mut stats, kept) = if let Some(pool) = shard.sender.h2.as_deref() {
+        let body = request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .map(bytes::Bytes::copy_from_slice);
+        // Boxed: a flow's worker is as large as everything it might wait on
+        match Box::pin(pool.send(
+            request.method(),
+            request.url(),
+            request.headers(),
+            body.clone(),
+            start,
+            None,
+        ))
+        .await
+        {
+            Ok(crate::h2_load::Sent::Redirected { status, location }) => {
                 let hop = Hop {
                     status,
                     location,
                     start,
                 };
-                let body = request
-                    .body()
-                    .and_then(|b| b.as_bytes())
-                    .map(bytes::Bytes::copy_from_slice);
                 let response = match follow(
                     request.method(),
                     request.url(),
                     body,
                     request.headers(),
-                    setup.headers(),
+                    pool.headers(),
                     &hop,
                 ) {
                     Ok(next) => send_hop(shard, next).await,
@@ -1531,36 +1789,88 @@ async fn send_step(
             sent => {
                 let ttfb = start.elapsed();
                 let response = sent.map(|sent| match sent {
-                    direct::Sent::Answered(response) => response,
-                    direct::Sent::Redirected { .. } => unreachable!("taken above"),
+                    crate::h2_load::Sent::Answered(response) => response,
+                    crate::h2_load::Sent::Redirected { .. } => unreachable!("taken above"),
                 });
                 let capture = shared.previews
                     && matches!(&response, Ok(r) if shared.details.claim(!r.status.is_success()));
-                let response = response.map(|r| Answer::Direct(r, request.url()));
-                let read = ResponseStats::with_body(
-                    response,
-                    start,
-                    ttfb,
-                    shared.preview(),
-                    capture,
-                    body_cap,
-                )
-                .await;
-                lines.done(setup, &route, read.0.error.is_some());
-                read
+                let response = response.map(|r| Answer::H2(Box::new(r), request.url()));
+                ResponseStats::with_body(response, start, ttfb, shared.preview(), capture, body_cap)
+                    .await
             }
-        },
-        None => {
-            let response = match shard.sender.client() {
-                Ok(client) => client.execute(request).await.map_err(|e| Failure::from(&e)),
-                Err(failure) => Err(failure),
-            };
-            let ttfb = start.elapsed();
-            let capture = shared.previews
-                && matches!(&response, Ok(r) if shared.details.claim(!r.status().is_success()));
-            let response = response.map(Answer::from);
-            ResponseStats::with_body(response, start, ttfb, shared.preview(), capture, body_cap)
-                .await
+        }
+    } else {
+        match direct {
+            Some((setup, route)) => match lines.send(setup, &route, start, None).await {
+                Ok(direct::Sent::Redirected { status, location }) => {
+                    let hop = Hop {
+                        status,
+                        location,
+                        start,
+                    };
+                    let body = request
+                        .body()
+                        .and_then(|b| b.as_bytes())
+                        .map(bytes::Bytes::copy_from_slice);
+                    let response = match follow(
+                        request.method(),
+                        request.url(),
+                        body,
+                        request.headers(),
+                        setup.headers(),
+                        &hop,
+                    ) {
+                        Ok(next) => send_hop(shard, next).await,
+                        Err(failure) => Err(failure),
+                    };
+                    let ttfb = start.elapsed();
+                    let capture = shared.previews
+                        && matches!(&response, Ok(r) if shared.details.claim(!r.status().is_success()));
+                    let response = response.map(Answer::from);
+                    ResponseStats::with_body(
+                        response,
+                        start,
+                        ttfb,
+                        shared.preview(),
+                        capture,
+                        body_cap,
+                    )
+                    .await
+                }
+                sent => {
+                    let ttfb = start.elapsed();
+                    let response = sent.map(|sent| match sent {
+                        direct::Sent::Answered(response) => response,
+                        direct::Sent::Redirected { .. } => unreachable!("taken above"),
+                    });
+                    let capture = shared.previews
+                        && matches!(&response, Ok(r) if shared.details.claim(!r.status.is_success()));
+                    let response = response.map(|r| Answer::Direct(r, request.url()));
+                    let read = ResponseStats::with_body(
+                        response,
+                        start,
+                        ttfb,
+                        shared.preview(),
+                        capture,
+                        body_cap,
+                    )
+                    .await;
+                    lines.done(setup, &route, read.0.error.is_some());
+                    read
+                }
+            },
+            None => {
+                let response = match shard.sender.client() {
+                    Ok(client) => client.execute(request).await.map_err(|e| Failure::from(&e)),
+                    Err(failure) => Err(failure),
+                };
+                let ttfb = start.elapsed();
+                let capture = shared.previews
+                    && matches!(&response, Ok(r) if shared.details.claim(!r.status().is_success()));
+                let response = response.map(Answer::from);
+                ResponseStats::with_body(response, start, ttfb, shared.preview(), capture, body_cap)
+                    .await
+            }
         }
     };
     stats.endpoint = index;
@@ -1581,6 +1891,14 @@ async fn send_step(
         return (stats, false);
     }
     if let Some((headers, body)) = kept {
+        if let Err(why) = crate::assert::check_all(&step.assertions, &body) {
+            stats.fail_step(why);
+            return (stats, false);
+        }
+        if let Err(why) = crate::assert::check_all(&shared.assertions, &body) {
+            stats.fail_step(why);
+            return (stats, false);
+        }
         if let Err(name) = step.capture(&headers, &body, vars) {
             stats.fail_step(format!("nothing for {{{{{name}}}}} in the response"));
             return (stats, false);
@@ -1608,6 +1926,20 @@ async fn send_one(
 
     // `--otlp`: the trace this request goes out with
     let trace = crate::trace::propagating().map(|run| (run, crate::trace::trace_of(turn as u64)));
+
+    if let Some(pool) = shard.sender.h2.as_deref() {
+        // Boxed, as the other rare paths are: a worker's future is as large
+        // as everything it might wait on, and there is one per connection
+        return Box::pin(send_h2(
+            shard,
+            pool,
+            target,
+            dns_times,
+            trace,
+            failure_bodies,
+        ))
+        .await;
+    }
 
     if let (Some(setup), Some(route)) = (&shard.sender.direct, shared.routes.get(index)) {
         let start = Instant::now();
@@ -1642,16 +1974,94 @@ async fn send_one(
             _ => shared.preview(),
         };
         let response = response.map(|r| Answer::Direct(r, &target.request.url));
-        let mut stats =
-            ResponseStats::from_response(response, start, ttfb, dns_times, preview, capture)
-                .await
-                .0;
+        // `--assert` needs the body; `--sse` times its events as it arrives
+        let body_cap = if shared.assertions.is_empty() {
+            0
+        } else {
+            crate::flow::BODY_CAP
+        };
+        let (mut stats, kept) = ResponseStats::read_run(
+            response, start, ttfb, dns_times, preview, capture, body_cap, shared.sse,
+        )
+        .await;
+        if stats.error.is_none() {
+            if let Some((_, body)) = kept {
+                if let Err(why) = crate::assert::check_all(&shared.assertions, &body) {
+                    stats.fail_step(why);
+                }
+            }
+        }
         lines.done(setup, route, stats.error.is_some());
         stats.endpoint = target.endpoint;
         stats.trace = trace.map(|(_, trace)| trace);
         return stats;
     }
     Box::pin(pooled(shard, target, dns_times, trace)).await
+}
+
+/// `send_one` over HTTP/2
+async fn send_h2(
+    shard: &Shard,
+    pool: &crate::h2_load::Pool,
+    target: &Target,
+    dns_times: Option<(Duration, Duration)>,
+    trace: Option<(u64, u64)>,
+    failure_bodies: &mut FailureBodies,
+) -> ResponseStats {
+    let shared = &shard.shared;
+    let start = Instant::now();
+    let sent = pool
+        .send(
+            &target.request.method,
+            &target.request.url,
+            &target.headers,
+            target.request.body.clone(),
+            start,
+            trace,
+        )
+        .await;
+    let ttfb = start.elapsed();
+    let response = match sent {
+        Ok(crate::h2_load::Sent::Answered(response)) => Ok(response),
+        Err(failure) => Err(failure),
+        Ok(crate::h2_load::Sent::Redirected { status, location }) => {
+            let hop = Hop {
+                status,
+                location,
+                start,
+            };
+            return Box::pin(redirected(shard, target, hop, dns_times, trace)).await;
+        }
+    };
+    let capture = shared.previews
+        && matches!(&response, Ok(r) if shared.details.claim(!r.status.is_success()));
+    let preview = match &response {
+        Ok(r) if !shared.previews && !r.status.is_success() && !failure_bodies.wants(r.status) => {
+            Preview::Never
+        }
+        _ => shared.preview(),
+    };
+    let response = response.map(|r| Answer::H2(Box::new(r), &target.request.url));
+    // `--assert` needs the body; `--sse` times its events as it arrives
+    let body_cap = if shared.assertions.is_empty() {
+        0
+    } else {
+        crate::flow::BODY_CAP
+    };
+    let (mut stats, kept) = ResponseStats::read_run(
+        response, start, ttfb, dns_times, preview, capture, body_cap, shared.sse,
+    )
+    .await;
+    if stats.error.is_none() {
+        if let Some((_, body)) = kept {
+            if let Err(why) = crate::assert::check_all(&shared.assertions, &body) {
+                stats.fail_step(why);
+            }
+        }
+    }
+    stats.endpoint = target.endpoint;
+    stats.trace = trace.map(|(_, trace)| trace);
+    stats
 }
 
 /// A redirect the direct path was answered with
@@ -1762,16 +2172,34 @@ async fn redirected(
     let capture = shared.previews
         && matches!(&response, Ok(r) if shared.details.claim(!r.status().is_success()));
     let response = response.map(Answer::from);
-    let mut stats = ResponseStats::from_response(
-        response,
-        hop.start,
-        ttfb,
-        dns_times,
-        shared.preview(),
-        capture,
-    )
-    .await
-    .0;
+    let (mut stats, kept) = if shared.assertions.is_empty() {
+        ResponseStats::from_response(
+            response,
+            hop.start,
+            ttfb,
+            dns_times,
+            shared.preview(),
+            capture,
+        )
+        .await
+    } else {
+        ResponseStats::with_body(
+            response,
+            hop.start,
+            ttfb,
+            shared.preview(),
+            capture,
+            crate::flow::BODY_CAP,
+        )
+        .await
+    };
+    if stats.error.is_none() {
+        if let Some((_, body)) = kept {
+            if let Err(why) = crate::assert::check_all(&shared.assertions, &body) {
+                stats.fail_step(why);
+            }
+        }
+    }
     stats.endpoint = target.endpoint;
     stats.trace = trace.map(|(_, trace)| trace);
     stats
@@ -1785,6 +2213,7 @@ fn run_headers(shard: &Shard) -> reqwest::header::HeaderMap {
         .direct
         .as_ref()
         .map(|setup| setup.headers().clone())
+        .or_else(|| shard.sender.h2.as_ref().map(|pool| pool.headers().clone()))
         .unwrap_or_default()
 }
 
@@ -1833,10 +2262,30 @@ async fn pooled(
     let capture = shared.previews
         && matches!(&response, Ok(r) if shared.details.claim(!r.status().is_success()));
     let response = response.map(Answer::from);
-    let mut stats =
-        ResponseStats::from_response(response, start, ttfb, dns_times, shared.preview(), capture)
-            .await
-            .0;
+    // `--assert` needs the body; `--sse` times its events as it arrives
+    let body_cap = if shared.assertions.is_empty() {
+        0
+    } else {
+        crate::flow::BODY_CAP
+    };
+    let (mut stats, kept) = ResponseStats::read_run(
+        response,
+        start,
+        ttfb,
+        dns_times,
+        shared.preview(),
+        capture,
+        body_cap,
+        shared.sse,
+    )
+    .await;
+    if stats.error.is_none() {
+        if let Some((_, body)) = kept {
+            if let Err(why) = crate::assert::check_all(&shared.assertions, &body) {
+                stats.fail_step(why);
+            }
+        }
+    }
     stats.endpoint = target.endpoint;
     stats.trace = trace.map(|(_, trace)| trace);
     stats
@@ -1933,6 +2382,10 @@ mod tests {
             user_agent: "pepe/test".into(),
             idle_connections: crate::request::IDLE_CONNECTIONS,
             allowed_hosts: Vec::new(),
+            sse: false,
+            assertions: Default::default(),
+            http2: false,
+            http2_max_streams: crate::h2_load::DEFAULT_MAX_STREAMS,
         };
         Request::new(
             url.into(),
@@ -1983,6 +2436,44 @@ mod tests {
         // DNS is sampled, not probed for every request
         let probes = results.iter().filter(|r| r.dns_times.is_some()).count();
         assert!((1..5).contains(&probes), "probes={probes}");
+    }
+
+    #[tokio::test]
+    async fn every_request_can_be_kept_a_line_each() {
+        let srv = server(Duration::ZERO).await;
+        let req = request(&srv.url, "GET", None);
+        let mut load = start(
+            req.build_clients(1).unwrap().0,
+            req,
+            2,
+            Plan::Count(30),
+            false,
+        );
+        let path = std::env::temp_dir().join(format!("pepe-requests-{}.csv", std::process::id()));
+        load.log_requests(&path, Vec::new()).unwrap();
+        let mut taken = 0;
+        while load.drain(|_| taken += 1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(taken, 30);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            31,
+            "the header and a line a request, on disk once the run ended: {text}"
+        );
+        assert_eq!(lines[0], crate::request_log::HEADER);
+        assert!(
+            lines[1..].iter().all(|l| l.contains(",,200,true,")),
+            "{text}"
+        );
+        let at: Vec<f64> = lines[1..]
+            .iter()
+            .map(|l| l.split(',').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert!(at.iter().all(|&s| (0.0..5.0).contains(&s)), "{at:?}");
     }
 
     /// A two-route server: /login hands out a token in JSON and a header,

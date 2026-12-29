@@ -12,12 +12,13 @@ HTTP load generator
 Usage: pepe [OPTIONS] [URL] [-- <ARGS>...] [COMMAND]
 
 Commands:
-  ping         Ping a URL: a request a second, each split into DNS, connect, TLS, first byte and download, on a graph
+  ping         Ping a host (ICMP) or a URL (a request a second, split into DNS, connect, TLS, first byte and download), on a graph
   ramp         Raise the load step by step to find where the target stops keeping up
   compare      Hold a run's JSON report against an earlier one and say what moved
   rerun        Run a saved test again, record the run, and say what moved since the run before
   history      The saved tests and their recorded runs
   api          Load-test every endpoint of an OpenAPI spec
+  init         Write a saved test per endpoint of an OpenAPI spec into .pepe/tests/, to start a project's tests from
   flow         Run a sequence of requests from a flow file, each step fed by the last
   replay       Send the URLs of an access log in their real proportions
   logs         Read nginx logs: requests per second now, against each minute, hour and day
@@ -28,7 +29,7 @@ Commands:
   self-update  Update pepe to the latest release, or say what's new in it
   completions  Tab completion for your shell: print the script, or --install it
   slack        Connect pepe to Slack from here, so --slack keeps a message there up to date as a run goes
-  export       Turn a JSON report into a page, a Markdown summary, text or CSV
+  export       Turn a JSON report into a page, a Markdown summary, text, CSV or JUnit XML
   help         Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -84,6 +85,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -105,6 +114,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -124,13 +142,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -149,6 +170,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -181,13 +205,13 @@ Options:
 ## pepe ping
 
 ```text
-Ping a URL: a request a second, each split into DNS, connect, TLS, first byte and download, on a graph
+Ping a host (ICMP) or a URL (a request a second, split into DNS, connect, TLS, first byte and download), on a graph
 
 Usage: pepe ping [OPTIONS] [TARGETS]...
 
 Arguments:
   [TARGETS]...
-          What to ping: URLs or hosts (https unless a port is given), host:port, aws:REGION, a range like 10.0.0.0/29, or commands with --cmd; several are graphed together
+          What to ping: a host (an ICMP echo, as ping does), a URL (HTTP), host:port (http), aws:REGION, a range like 10.0.0.0/29 (ICMP) or 10.0.0.0/29:8080, or commands with --cmd; several are graphed together
 
 Options:
       --every <TIME>
@@ -259,55 +283,55 @@ Options:
   -h, --help
           Print help
 
+  -s, --simple-graphics
+          Draw the graph with dots rather than braille, for terminals and fonts that lack it
+
+      --jsonl
+          No screen: one JSON object per ping on stdout, as it happens
+
   -n, --number <NUMBER>
           Number of requests to perform
           
           [default: 100]
-
-  -s, --simple-graphics
-          Draw the graph with dots rather than braille, for terminals and fonts that lack it
 
   -c, --concurrency <CONCURRENCY>
           Number of concurrent requests at a time
           
           [default: "one per core"]
 
-      --jsonl
-          No screen: one JSON object per ping on stdout, as it happens
-
       --csv
           No screen: one CSV line per ping on stdout, under a header
+
+      --save <FILE>
+          Write the JSON report to this file when the run ends, whatever else is shown
 
   -z, --duration <DURATION>
           Duration of the test, e.g. 10s, 3m, 2h (mutually exclusive with -n)
 
-      --save <FILE>
-          Write the JSON report to this file when the run ends, whatever else is shown
+      --show-body
+          Keep the first kilobyte of each body for the inspector
 
   -m, --method <METHOD>
           HTTP method, e.g. GET, POST, PUT, DELETE
           
           [default: GET]
 
-      --show-body
-          Keep the first kilobyte of each body for the inspector
+      --save-body <FILE>
+          Write the last body received to this file when the run ends
 
   -H, --headers <HEADERS>
           HTTP headers, e.g. -H 'Accept: application/json'
 
-      --save-body <FILE>
-          Write the last body received to this file when the run ends
-
       --http1
           Speak HTTP/1.1 even when the server offers HTTP/2; without it a ping takes h2 when the server offers it through ALPN
+
+      --once
+          One diagnosis and out: three quick pings, then the last one's phases, what answered, and what to look at; no screen
 
   -t, --timeout <TIMEOUT>
           Time in seconds to wait for a response
           
           [default: 20]
-
-      --once
-          One diagnosis and out: three quick pings, then the last one's phases, what answered, and what to look at; no screen
 
       --warmup <TIME>
           Send for this long before measuring, e.g. 5s: connections open, caches fill and JITs settle without counting against the run
@@ -317,6 +341,14 @@ Options:
 
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
+
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
 
   -d, --body <BODY>
           HTTP request body
@@ -339,6 +371,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -358,13 +399,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -383,6 +427,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -479,6 +526,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -500,6 +555,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -519,13 +583,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -544,6 +611,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -626,6 +696,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -647,6 +725,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -666,13 +753,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -691,6 +781,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -788,6 +881,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -809,6 +910,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -828,13 +938,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -853,6 +966,188 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
+
+      --metrics <ADDR>
+          Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
+
+  -i, --setup
+          Open the setup screen to review or change the settings before starting (it opens by itself when no URL is given)
+
+      --config <FILE>
+          Read settings from this file instead of ./pepe.toml; flags on the command line win over it
+
+      --write-config <FILE>
+          Write the settings as they stand to this file, as a pepe.toml, and exit
+
+      --load <NAME>
+          Run a test saved on the setup screen (ctrl-s): ./.pepe/tests/NAME.toml; flags on the command line win over it
+
+      --keep [<NAME>]
+          Keep the settings as they stand as a saved test, ./.pepe/tests/NAME.toml, then run. With --load and no NAME, the loaded test is updated in place; with another NAME, it's copied
+
+      --record
+          Keep the run's report under its saved test when it ends, as ./.pepe/runs/NAME/<moment>.json; the run has to be a saved test (--load NAME, or --keep NAME)
+```
+
+## pepe init
+
+```text
+Write a saved test per endpoint of an OpenAPI spec into .pepe/tests/, to start a project's tests from
+
+Usage: pepe init [OPTIONS] <SPEC>
+
+Arguments:
+  <SPEC>
+          The OpenAPI spec: a file, a URL, or the app's base URL to look for it under, as in `pepe init http://localhost:8000`
+
+Options:
+      --server <SERVER>
+          Base URL the tests send to, instead of the spec's server
+
+      --tag <TAG>
+          Only the endpoints with this tag, e.g. --tag Billing
+
+      --only <ONLY>
+          Only the endpoints matching this, e.g. 'GET /pets*' or '/pets/*'
+
+      --skip <SKIP>
+          Leave out endpoints matching this
+
+      --set <NAME=VALUE>
+          A parameter's value, written into the tests: --set id=42
+
+      --include-writes
+          Write tests for POST, PUT, PATCH and DELETE too, not only reads
+
+  -h, --help
+          Print help
+
+  -n, --number <NUMBER>
+          Number of requests to perform
+          
+          [default: 100]
+
+  -c, --concurrency <CONCURRENCY>
+          Number of concurrent requests at a time
+          
+          [default: "one per core"]
+
+  -z, --duration <DURATION>
+          Duration of the test, e.g. 10s, 3m, 2h (mutually exclusive with -n)
+
+  -m, --method <METHOD>
+          HTTP method, e.g. GET, POST, PUT, DELETE
+          
+          [default: GET]
+
+  -H, --headers <HEADERS>
+          HTTP headers, e.g. -H 'Accept: application/json'
+
+  -t, --timeout <TIMEOUT>
+          Time in seconds to wait for a response
+          
+          [default: 20]
+
+      --warmup <TIME>
+          Send for this long before measuring, e.g. 5s: connections open, caches fill and JITs settle without counting against the run
+
+      --threads <N|auto>
+          Threads sending requests (default 1), or "auto" to add one whenever those sending are all busy. One sends 100k requests a second or more; the dashboard says when it is the limit
+
+      --rate <PER_SECOND>
+          Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
+
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
+  -d, --body <BODY>
+          HTTP request body
+
+  -u, --user-agent <USER_AGENT>
+          User-Agent string, default is pepe/{version}
+
+  -p, --proxy <PROXY>
+          Proxy server URL: http://user:pass@host:port or socks5://host:port
+
+  -k, --insecure
+          Accept invalid TLS certificates (self-signed, expired, wrong host)
+
+      --disable-compression
+          Disable HTTP compression, e.g. gzip
+
+      --disable-keepalive
+          Disable HTTP keepalive, e.g. Connection: close
+
+      --disable-redirects
+          Prevent http redirects
+
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
+      --json
+          Output results in JSON format
+
+      --trace-header <NAME>
+          Response header holding the request id to show for the slowest requests and in the inspector, so they can be found in the server's logs; without it, X-Request-Id, traceparent, CF-Ray, X-Amzn-Trace-Id and other common ones are looked for
+
+      --vars <FILE>
+          Fill the {{holes}} in the URL, headers and body from this CSV file, whose first line names them: each request takes the next row, and the rows go round again. In a flow, each chain starts with the next row's values
+
+      --webhook <URL>
+          Send the run's verdict to this URL when it ends: a Slack, Discord, Teams or Google Chat webhook gets a message laid out for it, anything else the JSON report; repeat for more. ${NAME} is taken from the environment. A [[webhook]] table in pepe.toml says more
+
+      --webhook-on <EVENTS>
+          When the --webhook URLs are sent: start, progress, anomaly, end, fail (the end when a --fail-if was crossed), comma-separated; end by default
+
+      --slack[=<CHANNEL>]
+          Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
+
+      --export <FILE>
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
+
+      --snapshot <FILE>
+          Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
+
+      --events <FILE>
+          Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
+
+      --allow-host <HOST>
+          Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
+
+      --max-requests <N>
+          Refuse a run that would send more requests than this: -n above it, or -z without a --rate that bounds it
+
+      --max-rate <PER_SECOND>
+          Refuse a --rate above this, and a run with no --rate at all, which sends as fast as the target answers
+
+      --max-concurrency <N>
+          Refuse a concurrency above this
+
+      --dry-run
+          Say what would be sent, to where and how much, and send nothing; as JSON with --json
+
+      --fail-if <CONDITION>
+          End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -926,6 +1221,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -947,6 +1250,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -966,13 +1278,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -991,6 +1306,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -1075,6 +1393,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -1096,6 +1422,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -1115,13 +1450,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -1140,6 +1478,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -1209,6 +1550,9 @@ Options:
       --until <TIME>
           Leave out what is newer than this, e.g. 1h for up to an hour ago; with --since, a stretch in the past. A log read up to a time in the past isn't followed
 
+      --serve [<ADDR>]
+          Serve the screen as a web page, live, at ADDR (127.0.0.1:7880 when none is given): the link printed carries the token that opens it. The page is the screen: the logs are followed until stopped
+
   -h, --help
           Print help
 
@@ -1247,6 +1591,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -1268,6 +1620,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -1287,13 +1648,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -1312,6 +1676,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -1388,6 +1755,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -1409,6 +1784,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -1428,13 +1812,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -1453,6 +1840,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -1526,6 +1916,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -1547,6 +1945,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -1566,13 +1973,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -1591,6 +2001,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -1666,6 +2079,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -1687,6 +2108,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -1706,13 +2136,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -1731,6 +2164,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -1800,6 +2236,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -1821,6 +2265,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -1840,13 +2293,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -1865,6 +2321,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -1945,6 +2404,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -1966,6 +2433,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -1985,13 +2461,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -2010,6 +2489,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -2088,6 +2570,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -2109,6 +2599,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -2128,13 +2627,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -2153,6 +2655,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -2228,6 +2733,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -2249,6 +2762,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -2268,13 +2790,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -2293,6 +2818,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -2374,6 +2902,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -2395,6 +2931,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -2414,13 +2959,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -2436,6 +2984,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -2515,6 +3066,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -2536,6 +3095,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -2555,13 +3123,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -2580,6 +3151,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own
@@ -2606,20 +3180,20 @@ Options:
 ## pepe export
 
 ```text
-Turn a JSON report into a page, a Markdown summary, text or CSV
+Turn a JSON report into a page, a Markdown summary, text, CSV or JUnit XML
 
 Usage: pepe export [OPTIONS] <REPORT>
 
 Arguments:
   <REPORT>
-          The JSON report: a run's (--json, --snapshot, a recorded run), a ramp's or a ping's
+          The JSON report: a run's (--json, --snapshot, a recorded run), a ramp's, a ping's, or pepe logs' (as .xml)
 
 Options:
   -o, --out <FILE>
           Where it goes, its format from its extension; beside the report by default
 
       --to <FORMAT>
-          The format when -o doesn't say: html (the default), json, md, txt, csv, or all
+          The format when -o doesn't say: html (the default), json, md, txt, csv, xml (JUnit), or all
 
       --open
           Open it once written
@@ -2662,6 +3236,14 @@ Options:
       --rate <PER_SECOND>
           Start this many requests a second, spread evenly, instead of as many as the concurrency allows; -c is then the most in flight at once, and pepe says when it holds the rate back
 
+      --distribution <MODE>
+          Arrival spacing under `--rate`: `uniform` (evenly spaced, default) or `poisson` (exponential inter-arrival times)
+          
+          [default: uniform]
+
+      --stages <STAGES>
+          Multi-stage load profile: comma-separated `DURATION:TARGET` stages ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+
   -d, --body <BODY>
           HTTP request body
 
@@ -2683,6 +3265,15 @@ Options:
       --disable-redirects
           Prevent http redirects
 
+      --sse
+          Measure Server-Sent Events and streaming responses: reports time to first event (TTFE), inter-event latency, and events per second
+
+      --http2
+          Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over plain HTTP), multiplexing up to `--http2-max-streams` requests per connection
+
+      --http2-max-streams <N>
+          Maximum concurrent HTTP/2 streams multiplexed on one connection (default 100; implies `--http2`)
+
       --json
           Output results in JSON format
 
@@ -2702,13 +3293,16 @@ Options:
           Keep a Slack message up to date as the run goes: posted at the start, edited with the numbers, anomalies in its thread, the verdict at the end. --slack alone posts in the channel `pepe slack connect` kept; --slack=#channel elsewhere
 
       --export <FILE>
-          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second; repeat for more
+          Write the report to FILE as well, in the format its extension says: .html a self-contained page (curves, thresholds, the last run), .json the report, .md a summary for a PR, .txt what pepe prints, .csv the run's numbers a row a second, .xml each threshold a test (JUnit, for CI); repeat for more
 
       --snapshot <FILE>
           Write the JSON report so far to this file every minute while the run goes, and once more when it ends, so a long run's numbers survive a crash or a lost terminal; it has a minute-by-minute timeline of the whole run
 
       --events <FILE>
           Write the run as it goes to FILE (- for stdout), a JSON line at a time: start, progress a second, anomalies, steering, and the report last
+
+      --requests-csv <FILE>
+          Write every request to FILE as the run goes, a CSV line each: when it went out, the endpoint or step, the status, the latency and its phases, the bytes, why it failed. For a spreadsheet or a notebook; --export .csv is a row a second
 
       --allow-host <HOST>
           Refuse to send anywhere but these hosts: api.example.com exactly, or .example.com for it and its subdomains; repeat for more. Every target is checked before anything is sent
@@ -2727,6 +3321,9 @@ Options:
 
       --fail-if <CONDITION>
           End with exit code 4 when the run crosses this, for CI and scripts: 'p99 > 300ms', 'errors > 1%'; repeat for more. The report is still printed. pepe logs takes '5xx > 2%', '4xx > 20%' and 'rate < 5/s' too. (pepe ping has --slo for the same.)
+
+      --assert <ASSERTION>
+          Assert every response body matches this check, or count the request as a failure: 'contains:ok', 'regex:"status":"ok"', 'json:$.status == ok', or 'json:$.data.id'; repeat for more
 
       --metrics <ADDR>
           Serve the live numbers for Prometheus at http://ADDR/metrics while the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long ping shows up in Grafana next to the server's own

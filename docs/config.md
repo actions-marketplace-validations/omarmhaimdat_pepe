@@ -33,6 +33,7 @@ requests = 1000                     # -n
 duration = "1m"                     # -z; wins over requests
 concurrency = 50                    # -c; one per core when left out
 rate = 500                          # --rate: started a second
+distribution = "uniform"            # --distribution: "uniform" or "poisson"
 warmup = "5s"                       # --warmup: sent, not counted
 threads = "auto"                    # --threads: a number, or "auto"
 timeout = 5                         # -t, in seconds; 20 when left out
@@ -44,11 +45,16 @@ insecure = false                    # true is -k: any certificate
 compression = true                  # false is --disable-compression
 keep-alive = true                   # false is --disable-keepalive
 redirects = true                    # false is --disable-redirects
+sse = false                         # true is --sse: streaming / SSE event timing
+http2 = false                       # true is --http2
+http2-max-streams = 100             # --http2-max-streams: streams per H2 connection
 trace-header = "X-Request-Id"       # the header with a request's id
 
 # What to keep, and who to tell
 export = ["report.html", "summary.md"]   # --export: the report as these
 snapshot = "soak.json"              # --snapshot: on disk, every minute
+requests-csv = "requests.csv"       # --requests-csv: every request, a line each
+assert = ["json:$.status == ok"]    # --assert: body assertions on every response
 webhook = "${SLACK_WEBHOOK_URL}"    # --webhook, or [[webhook]] tables
 
 # Guardrails: checked before anything is sent, in every mode
@@ -213,7 +219,7 @@ pepe --load api-health --keep api-health-20                           # or keep 
 pepe rerun api-health --gate                                          # run, record, compare with the last
 ```
 
-`ctrl-s` on the setup screen or a dashboard does the same as `--keep`. With saved tests in the project, `pepe` alone opens on the list of them.
+`ctrl-s` on the setup screen or a dashboard does the same as `--keep`. `pepe init` writes one per endpoint of an OpenAPI spec ([Tests from a spec](api.md#tests-from-a-spec)). With saved tests in the project, `pepe` alone opens on the list of them.
 
 - **A name** is letters, digits, `.`, `-` and `_`, up to 64, not starting with a dot.
 - **The file picks the mode.** `--load` runs a test with a `[ramp]` table as a ramp, one with `[api]` as an API test, one with `[ping]` as a ping, anything else as a plain run.

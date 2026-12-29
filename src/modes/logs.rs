@@ -92,7 +92,15 @@ pub(crate) async fn run_logs(
     }
     // A log that is piped in has stdin; the screen needs it for its keys,
     // so the pipe is put aside and the terminal takes its place
-    let mut screen = !args.json && stdout().is_terminal();
+    let serving = what.serve.is_some();
+    // --serve: the page is the screen, the terminal keeps only its links
+    let mut screen = !args.json && !serving && stdout().is_terminal();
+    if serving && args.json {
+        fail(
+            "--serve shows the logs as a page while they are followed; --json reads them once"
+                .into(),
+        );
+    }
     let mut aside = None;
     if screen && files.is_empty() {
         aside = crate::logs::piped_aside();
@@ -103,7 +111,7 @@ pub(crate) async fn run_logs(
     // once and for the chart to have something in it. A log nobody is
     // writing has no now, and is read whole.
     let mut since = since;
-    if screen && since.is_none() && until.is_none() && !what.all && !files.is_empty() {
+    if (screen || serving) && since.is_none() && until.is_none() && !what.all && !files.is_empty() {
         let wall = crate::logs::wall();
         if crate::logs::being_written(&files, &parser, wall) {
             since = Some(wall - window.max(crate::logs::LOOKBACK));
@@ -114,7 +122,7 @@ pub(crate) async fn run_logs(
         piped: aside,
         parser,
         since,
-        follow: screen,
+        follow: screen || serving,
         exact_paths: what.exact_paths,
         filter,
     };
@@ -138,7 +146,7 @@ pub(crate) async fn run_logs(
         concurrency: 0,
         ..hook_run(args)
     };
-    if !screen {
+    if !screen && !serving {
         job.follow = false;
         let shared = crate::logs::Shared::default();
         crate::logs::read(&job, &shared);
@@ -169,6 +177,7 @@ pub(crate) async fn run_logs(
             }
             (report, checks)
         };
+        export(args, &report);
         if !hooks.is_empty() {
             crate::webhook::begin(run("the log as it was read".into()), &hooks);
             crate::webhook::end(
@@ -186,7 +195,38 @@ pub(crate) async fn run_logs(
         return Ok(());
     }
     let check = update::Check::start();
+    // --serve: bound before anything is read, so a taken port says so at once
+    let listener = match &what.serve {
+        Some(spec) => Some(
+            crate::serve::logs::listen(spec)
+                .await
+                .unwrap_or_else(|e| fail(e)),
+        ),
+        None => None,
+    };
     let shared = crate::logs::start(job.clone());
+    let mut viewers = None;
+    if let Some(listener) = listener {
+        let token = crate::serve::new_token();
+        let addr = listener.local_addr()?;
+        let hub = crate::serve::logs::Hub::new(
+            shared.clone(),
+            job.parser.clone(),
+            job.exact_paths,
+            name.clone(),
+            window,
+            conditions.clone(),
+            token.clone(),
+        );
+        viewers = Some(hub.clone());
+        tokio::spawn(crate::serve::logs::serve(hub, listener));
+        let ways = crate::serve::logs::links(addr, &token);
+        let opened = std::io::stderr().is_terminal() && crate::slack::open_browser(&ways[0].link);
+        eprint!(
+            "{}",
+            crate::serve::banner::links(&name, addr, &ways, opened)
+        );
+    }
     // --metrics: the page is rendered again every second while it follows
     if exporter::address().is_some() {
         let shared = shared.clone();
@@ -204,20 +244,30 @@ pub(crate) async fn run_logs(
         crate::webhook::begin(run(format!("following {name}")), &hooks);
     }
     let watch = crate::logs_verdict::Watch::new(conditions, window);
-    let (outcome, watch) = {
-        let _watchdog = CtrlCWatchdog::arm();
-        let _terminal = TerminalGuard::enter()?;
-        let mut screen =
-            ui::LogsScreen::new(shared.clone(), job.parser.clone(), name.clone(), window)
-                .watching(watch);
-        let outcome = screen.run().await;
-        (outcome, screen.into_watch())
+    let (outcome, watch) = match screen {
+        true => {
+            let _watchdog = CtrlCWatchdog::arm();
+            let _terminal = TerminalGuard::enter()?;
+            let mut screen =
+                ui::LogsScreen::new(shared.clone(), job.parser.clone(), name.clone(), window)
+                    .watching(watch);
+            let outcome = screen.run().await;
+            (outcome, screen.into_watch())
+        }
+        // Followed until stopped, the page the only thing shown: the limits
+        // are watched as the screen watches them, a crossing kept
+        false => (Ok(()), followed(&shared, watch, viewers).await),
     };
     shared.stop();
     outcome?;
     let checks = watch.checks();
     {
         let stats = shared.lock();
+        if !screen {
+            if let Some(trouble) = &stats.trouble {
+                eprintln!("error: {trouble}");
+            }
+        }
         let wall = crate::logs::wall();
         let findings = crate::logs_verdict::findings(&stats, stats.clock(wall), window);
         print_report(&with_verdict(
@@ -225,8 +275,9 @@ pub(crate) async fn run_logs(
             &findings,
             &checks,
         ));
-        if !hooks.is_empty() {
+        if !hooks.is_empty() || !args.export.is_empty() {
             let report = full_report(&stats, &job, wall, window, what.rows, &findings, &checks);
+            export(args, &report);
             crate::webhook::end(
                 &report,
                 &crate::webhook::Ending {
@@ -242,6 +293,71 @@ pub(crate) async fn run_logs(
         std::process::exit(4);
     }
     Ok(())
+}
+
+/// Follow the logs with no screen until stopped, by Ctrl-C or, as a
+/// service or a container is stopped, SIGTERM: the limits ticked each second
+async fn followed(
+    shared: &crate::logs::Shared,
+    mut watch: crate::logs_verdict::Watch,
+    page: Option<std::sync::Arc<crate::serve::logs::Hub>>,
+) -> crate::logs_verdict::Watch {
+    let stop = stopped();
+    tokio::pin!(stop);
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+    // Under --serve at a terminal, one line says it is live and who is watching
+    let mut live = page
+        .filter(|_| std::io::stderr().is_terminal())
+        .map(|hub| (hub, crate::serve::banner::Live::default()));
+    loop {
+        tokio::select! {
+            _ = &mut stop => {
+                if let Some((_, line)) = &mut live {
+                    line.clear();
+                }
+                return watch;
+            }
+            _ = every.tick() => {
+                let stats = shared.lock();
+                watch.tick(&stats, crate::logs::wall());
+                if let Some((hub, line)) = &mut live {
+                    line.draw(stats.lines, stats.requests, hub.viewers());
+                }
+            }
+        }
+    }
+}
+
+/// Resolves on Ctrl-C, or SIGTERM where there is one
+async fn stopped() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// `--export`: the report as .json, or its limits as tests in .xml
+fn export(args: &Cli, report: &serde_json::Value) {
+    let snap = crate::export::Snapshot {
+        report: report.clone(),
+        ..Default::default()
+    };
+    for path in &args.export {
+        let saved = crate::export::Format::of_path(path)
+            .and_then(|format| crate::export::save(format, &snap, path));
+        match saved {
+            Ok(path) => eprintln!("exported {}", path.display()),
+            Err(e) => eprintln!("couldn't export: {e}"),
+        }
+    }
 }
 
 /// The JSON report, with the verdict and each limit

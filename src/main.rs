@@ -6,6 +6,7 @@ use crate::cli::Cli;
 use crate::ramp::RampPlan;
 
 mod api;
+mod assert;
 mod cache;
 mod cert;
 mod cli;
@@ -22,7 +23,9 @@ mod export;
 mod exporter;
 mod flow;
 mod guard;
+mod h2_load;
 mod html;
+mod icmp;
 mod insights;
 mod json_report;
 mod load;
@@ -37,11 +40,14 @@ mod ping;
 mod ramp;
 mod replay;
 mod request;
+mod request_log;
 mod response;
 mod schema;
 mod serve;
 mod settings;
 mod slack;
+mod sse;
+mod stages;
 mod store;
 mod terminal;
 mod timeline;
@@ -346,6 +352,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
         return modes::flow::run_flow(&args, &what).await;
+    }
+    if let Some(cli::Command::Init(what)) = args.command.clone() {
+        return modes::init::run_init(&args, &what, &matches).await;
     }
     if let Some(cli::Command::Api(api)) = args.command.clone() {
         if api.spec.is_empty() {

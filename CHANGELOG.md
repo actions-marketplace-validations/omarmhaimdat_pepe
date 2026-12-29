@@ -6,6 +6,747 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.66.1](https://github.com/omarmhaimdat/pepe/compare/v0.66.0...v0.66.1) - 2026-12-25
+
+### Fixed
+
+- *(deps)* bump windows-sys from 0.61.2 to 0.101.0 ([#285](https://github.com/omarmhaimdat/pepe/pull/285))
+
+## [0.66.0](https://github.com/omarmhaimdat/pepe/compare/v0.65.0...v0.66.0) - 2026-12-21
+
+### Added
+
+- *(load)* add streaming and Server-Sent Events timing (--sse) ([#276](https://github.com/omarmhaimdat/pepe/pull/276))
+
+  ## What
+
+  Adds streaming and Server-Sent Events timing (`--sse`, `sse = true` in
+  `pepe.toml`):
+
+  ```bash
+  pepe --sse --json -n 100 -c 10 https://api.example.com/events
+  ```
+
+  - **Incremental SSE & stream parser (`src/sse.rs`):** parses SSE events
+  (`data:` blocks delimited by blank lines) incrementally as body chunks
+  arrive—falling back to chunk-level timing for non-SSE streaming
+  responses—and records time to first event (TTFE), inter-event latency,
+  and event counts.
+  - **Zero overhead when unused:** parsing only runs when `--sse` is set;
+  results flow through `Metrics::sse` into an additive `summary.streaming`
+  section in the JSON report (`total_events`, `events_per_second`,
+  `events_per_request`, `ttfe_ms`, and `inter_event_ms` percentiles).
+  - **Config, MCP, and docs:** adds `sse` to `pepe.toml`, `pepe mcp`
+  tools, completions, man pages, and docs.
+
+  ## Why
+
+  Standard HTTP latency only measures headers (`ttfb`) and stream
+  completion (`duration`), hiding how quickly streaming endpoints emit
+  their first event and how steadily subsequent events arrive.
+
+  ## Checked
+
+  - `cargo test` (489 tests passed, including new `sse` incremental event
+  parsing, chunk fallback, and aggregation tests)
+  - `cargo clippy --all-targets -- -D warnings` (passed)
+  - `cargo fmt --check` (passed)
+  - `UPDATE_CONTRIB=1 cargo test contrib` and `python3 site/build-docs.py`
+  (passed)
+
+
+- *(load)* add response body assertions (--assert, flow step assert) ([#272](https://github.com/omarmhaimdat/pepe/pull/272))
+
+  ## What
+
+  Adds response body assertions (`--assert`, `assert = [...]` in
+  `pepe.toml`, and `assert = [...]` on `pepe flow` steps):
+
+  ```bash
+  pepe -z 30s -c 20 --assert 'json:$.status == ok' --assert 'contains:healthy' https://api.example.com/health
+  pepe -n 500 --assert 'regex:"id"\s*:\s*\d+' https://api.example.com/items
+  ```
+
+  - **Assertion syntax (`src/assert.rs`):** supports `contains:TEXT` (or
+  bare `TEXT`), `regex:PATTERN`, and `json:$.path` (non-null existence),
+  `json:$.path == VALUE`, and `json:$.path != VALUE` using the existing
+  JSONPath walker.
+  - **Zero overhead when unused:** response bodies are only buffered (up
+  to 1 MiB) when at least one assertion is active; failed assertions mark
+  the request as failed so they count in error clustering, `--fail-if`,
+  the dashboard, and the JSON report.
+  - **Flows, config, and MCP:** adds `assert = [...]` to `[[step]]` in
+  flow files (checked before captures, ending the chain on failure),
+  `assert` in `pepe.toml`, and `assert` in `pepe mcp`.
+
+  ## Why
+
+  HTTP 200 responses that carry application-level error payloads (common
+  in GraphQL, RPC, and API gateways) previously counted as successes. Body
+  assertions surface them directly as failures in every mode.
+
+  ## Checked
+
+  - `cargo test` (490 tests passed, including new `assert` unit tests for
+  substring, regex, JSONPath existence/equality/inequality, and invalid
+  spec validation)
+  - `cargo clippy --all-targets -- -D warnings` (passed)
+  - `cargo fmt --check` (passed)
+  - `UPDATE_CONTRIB=1 cargo test contrib` and `python3 site/build-docs.py`
+  (passed)
+
+
+- *(load)* add multi-stage load profiles (--stages) and Poisson arrivals (--distribution) ([#274](https://github.com/omarmhaimdat/pepe/pull/274))
+
+  ## What
+
+  Adds multi-stage load profiles (`--stages` / `[[stages]]`) and Poisson
+  arrival spacing (`--distribution poisson`):
+
+  ```bash
+  # Ramp concurrency from 10 -> 50 -> hold -> spike to 200 -> cool down
+  pepe --stages '30s:50,2m:50,30s:200,30s:0' https://api.example.com/health
+
+  # Rate stages with Poisson (exponential) inter-arrival times
+  pepe --stages '30s:100/s,2m:500/s,30s:100/s' --distribution poisson -c 100 https://api.example.com/health
+  ```
+
+  - **Multi-stage profiles (`src/stages.rs`):** parses comma-separated or
+  repeated `DURATION:TARGET` stages for either concurrency (`30s:100`) or
+  arrival rate (`30s:500/s`), interpolates smoothly across each stage,
+  drives the run's duration automatically, and enforces
+  `--max-concurrency` and `--max-rate` guardrails against the profile
+  peak.
+  - **Poisson arrivals (`--distribution uniform|poisson`):** uses a
+  lock-free xorshift64* exponential sampler in `Control::pace` when
+  `poisson` is selected, keeping `uniform` pacing unchanged by default.
+  - **Config, MCP, and docs:** adds `distribution` and `[[stages]]` to
+  `pepe.toml`, `pepe mcp` tools, completions, man pages, and docs.
+
+  ## Why
+
+  Flat concurrency and uniform pacing don't capture real traffic shapes
+  (ramps, spikes, recovery) and can introduce artificial synchronization
+  waves. Stages and Poisson arrivals enable realistic traffic modeling
+  without leaving `pepe`.
+
+  ## Checked
+
+  - `cargo test` (489 tests passed, including new `stages` parsing,
+  validation, and linear interpolation tests)
+  - `cargo clippy --all-targets -- -D warnings` (passed)
+  - `cargo fmt --check` (passed)
+  - `UPDATE_CONTRIB=1 cargo test contrib` and `python3 site/build-docs.py`
+  (passed)
+
+
+## [0.65.0](https://github.com/omarmhaimdat/pepe/compare/v0.64.0...v0.65.0) - 2026-12-21
+
+### Added
+
+- *(load)* add HTTP/2 support on the load path (--http2, --http2-max-streams) ([#271](https://github.com/omarmhaimdat/pepe/pull/271))
+
+  ## What
+
+  Adds HTTP/2 multiplexing to the load engine (`--http2` and
+  `--http2-max-streams`):
+
+  ```bash
+  pepe --http2 --http2-max-streams 100 -z 30s -c 200 https://api.example.com/health
+  pepe --http2 -n 5000 -c 64 http://localhost:8080/
+  ```
+
+  - **Per-shard HTTP/2 pool (`src/h2_load.rs`):** multiplexes up to
+  `--http2-max-streams` (default 100) concurrent streams per connection
+  over `tokio-rustls` (ALPN `h2`) for HTTPS and prior-knowledge `h2c` for
+  plain HTTP, opening additional connections automatically when
+  concurrency exceeds the per-connection stream cap.
+  - **Full engine integration:** plugs into `ResponseStats` via
+  `Answer::H2` for phase timings (`connect`, `ttfb`, `download`),
+  `Server-Timing`, cache headers, `traceparent`, failure body previews,
+  redirects (respecting `--allow-host` and `--disable-redirects`), and
+  flows (`pepe flow`).
+  - **Config, MCP, and docs:** adds `http2` and `http2-max-streams` to
+  `pepe.toml`, `pepe mcp` tools, completions, man pages, and docs.
+
+  ## Why
+
+  Production APIs behind CDNs, load balancers, and reverse proxies heavily
+  serve HTTP/2. Supporting `--http2` on the load path enables testing
+  HTTP/2 multiplexing and stream concurrency limits directly from `pepe`
+  using the existing `h2` dependency.
+
+  ## Checked
+
+  - `cargo test` (489 tests passed, including new `h2_load` multiplexing,
+  POST body, redirect, and connection-scaling tests)
+  - `cargo clippy --all-targets -- -D warnings` (passed)
+  - `cargo fmt --check` (passed)
+  - `UPDATE_CONTRIB=1 cargo test contrib` and `python3 site/build-docs.py`
+  (passed)
+
+
+
+### Fixed
+
+- *(deps)* bump windows-sys from 0.59.0 to 0.61.2 ([#278](https://github.com/omarmhaimdat/pepe/pull/278))
+
+- *(deps)* bump the cargo-minor-patch group across 1 directory with 6 updates ([#282](https://github.com/omarmhaimdat/pepe/pull/282))
+
+- *(load)* box the HTTP/2 send so a worker stays small (bench regression) ([#281](https://github.com/omarmhaimdat/pepe/pull/281))
+
+  The regression gate on the v0.65.0 release PR ([#275](https://github.com/omarmhaimdat/pepe/pull/275)) fails:
+  `slow20ms-c1000` peak memory is 13.9 -> 18.2 MB (+31%, limit 25%)
+  against v0.64.0. The only code change in that release is #271 (HTTP/2),
+  and its own gate was skipped.
+
+
+- *(deps)* serde_json 1.0.157 for RUSTSEC-2026-0649/0650/0659, off yanked serde 1.0.229 ([#280](https://github.com/omarmhaimdat/pepe/pull/280))
+
+  The Audit job fails on every open PR because master's lockfile has
+  serde_json 1.0.154 (RUSTSEC-2026-0649, -0650, -0659) and
+  serde/serde_core/serde_derive 1.0.229, which were yanked.
+
+  - `Cargo.lock`: serde_json 1.0.154 -> 1.0.157, serde* 1.0.229 -> 1.0.230
+  - `bench/server/Cargo.lock`: serde_core, serde_derive 1.0.229 -> 1.0.230
+
+  `cargo audit --deny warnings` passes on both lockfiles; `cargo test
+  --locked` passes. Once this is merged, rerunning Audit on the other PRs
+  is enough: none of them touch the lockfiles.
+
+
+
+### Other
+
+- *(nix)* update flake.lock ([#283](https://github.com/omarmhaimdat/pepe/pull/283))
+
+  Automated changes by the
+  [update-flake-lock](https://github.com/DeterminateSystems/update-flake-lock)
+  GitHub Action.
+
+  ```
+  Flake lock file updates:
+
+  • Updated input 'nixpkgs':
+      'github:NixOS/nixpkgs/e713fda5ec9fad59317d86214b1ee646a11896ea?narHash=sha256-OKvZpNQnLc24N/vuklyiHDYmFT4ZQRb5b3Rovh1/Hkg%3D' (2026-11-29)
+    → 'github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6?narHash=sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE%3D' (2026-12-16)
+  ```
+
+  ### Running GitHub Actions on this PR
+
+  GitHub Actions will not run workflows on pull requests which are opened
+  by a GitHub Action.
+
+  **To run GitHub Actions workflows on this PR, close and re-open this
+  pull request.**
+
+
+- *(nix)* update flake.lock ([#273](https://github.com/omarmhaimdat/pepe/pull/273))
+
+  Automated changes by the
+  [update-flake-lock](https://github.com/DeterminateSystems/update-flake-lock)
+  GitHub Action.
+
+  ```
+  Flake lock file updates:
+
+  • Updated input 'nixpkgs':
+      'github:NixOS/nixpkgs/e713fda5ec9fad59317d86214b1ee646a11896ea?narHash=sha256-OKvZpNQnLc24N/vuklyiHDYmFT4ZQRb5b3Rovh1/Hkg%3D' (2026-11-29)
+    → 'github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884?narHash=sha256-CiN1yJeCXmymj87irCF6TEvUCqZU7dRwN0C91bQ5t/Y%3D' (2026-12-09)
+  ```
+
+  ### Running GitHub Actions on this PR
+
+  GitHub Actions will not run workflows on pull requests which are opened
+  by a GitHub Action.
+
+  **To run GitHub Actions workflows on this PR, close and re-open this
+  pull request.**
+
+
+- the roadmap brought up to date ([#266](https://github.com/omarmhaimdat/pepe/pull/266))
+
+  ## What
+
+  - Items marked "next release" that have since shipped now carry their
+  versions:
+    - `--vars`: v0.44.0
+    - webhooks: v0.45.0
+    - Slack live: v0.46.0
+    - Slack interactive: v0.47.0
+    - HTML report: v0.50.0
+    - flows on the direct path: v0.55.2
+  - Distributed runs are ticked (`pepe serve` and `pepe worker --join`,
+  v0.56.0 to v0.58.0). So is `logs --serve` (v0.59.0 to v0.61.0).
+  - ICMP for a host is listed under "Every day", for the next release.
+
+  The 1.0 section is unchanged.
+
+
+## [0.64.0](https://github.com/omarmhaimdat/pepe/compare/v0.63.0...v0.64.0) - 2026-12-06
+
+### Added
+
+- *(export)* JUnit XML for CI, and every request as CSV ([#265](https://github.com/omarmhaimdat/pepe/pull/265))
+
+  ## What
+
+  **JUnit XML**, so CI systems show pepe's limits as test results.
+  - Where you get it: `--export report.xml`, `pepe export R.json --to
+  xml`, `.xml` in `--to all`, F4, and `GET /api/runs/ID/report?format=xml`
+  on `pepe serve`.
+  - **Run:** an `answered` test, and one test per `--fail-if`, failing
+  with the measured value when crossed.
+  - **Ping:** `<target> answered`, and one test per `--slo` key.
+  - **Ramp:** `until <condition>`, passing, with the concurrency it
+  stopped at.
+  - **`pepe logs`:** `read`, and one test per `--fail-if`. `pepe logs
+  --export x.xml|x.json` now works too.
+  - Written by hand with no new dependency. The output is the same, byte
+  for byte, for the same report.
+
+  **`--requests-csv FILE`:** one line per request, with `time`, `at_s`,
+  `endpoint`, `status`, `ok`, `latency_ms`, `ttfb_ms`, `download_ms`,
+  `dns_ms`, `waited_ms`, `bytes`, `error`.
+  - Works in run, ramp, api, flow and replay. It is also `requests-csv` in
+  `pepe.toml` and in saved tests.
+  - `pepe ping` refuses it and points to its own `--csv`.
+  - Lines are streamed through a 64 KB buffer as results arrive. The file
+  is complete even when the run then exits 4.
+  - It's a flag rather than a `.csv` export because `.csv` already means a
+  row a second, and exports are made from the report, which never holds
+  every request.
+
+  ## Hot path
+
+  - **Flag off:** one relaxed atomic read per request, and the record sent
+  is the same as before.
+  - **Flag on:** each result is boxed with its start time.
+  - A release build against a local server at `-c 32` showed no difference
+  from master. The machine was busy, so the absolute numbers are noisy.
+
+  ## Checked
+
+  - `cargo test`, clippy and fmt pass. New tests cover format parsing,
+  run, ping, ramp and logs suites, CSV quoting, and a real load written to
+  a file.
+  - Run by hand: a ping with `--slo total=5` gave one passing and one
+  failing test case. A 50-request run with `--requests-csv` wrote 50
+  lines.
+
+  ## Not here
+
+  A run's JSON report doesn't keep `--fail-if` results. So `pepe export
+  run.json --to xml` has only the `answered` test; the full suite comes
+  from `--export` during the run.
+
+
+## [0.63.0](https://github.com/omarmhaimdat/pepe/compare/v0.62.0...v0.63.0) - 2026-12-06
+
+### Added
+
+- *(api)* find the spec under a base URL, and pepe init ([#264](https://github.com/omarmhaimdat/pepe/pull/264))
+
+  ## What
+
+  - **`pepe api http://localhost:8000`:** a base URL instead of a spec.
+  pepe looks where frameworks serve their spec and uses the first answer
+  that is one:
+    - FastAPI `/openapi.json`
+    - NestJS `/api-json`, `/docs-json`, `/swagger-json`
+    - Spring `/v3/api-docs` (and `.yaml`), `/v2/api-docs`
+    - ASP.NET `/swagger/v1/swagger.json`, `/openapi/v1.json`
+    - Django `/api/schema/`, `/swagger/?format=openapi`
+    - `/swagger.json` and `/openapi.yaml`
+
+  It says where it found the spec (`found the spec at …/openapi.json
+  (FastAPI)`), and the JSON report gets `spec_found`. When none answers,
+  the error lists what each place said. If nothing is listening, the
+  search stops at once. `--dry-run` lists the places it would look and
+  sends nothing.
+  - **`pepe init URL|SPEC`:** writes a saved test per endpoint into
+  `.pepe/tests/`, named like `get-pets-id`.
+    - GET, HEAD and OPTIONS only, unless `--include-writes`.
+    - It never overwrites a file; existing ones are listed as skipped.
+    - `--dry-run` lists what it would write. `--json` is supported.
+  - `-n`, `-c`, `-z`, `--rate`, `-H`, `-t` and `--warmup` are copied into
+  the tests only when typed.
+  - **Server-Timing recipes** in `docs/load-test.md`, one each for
+  FastAPI, Django, Express/NestJS, Spring and ASP.NET Core. They give pepe
+  the server's own time to read.
+
+  ## Tightening
+
+  Fetching a spec, and every redirect on the way, is now checked against
+  `--allow-host`, in the interactive mode too. Before, the spec fetch
+  wasn't checked at all.
+
+  ## Checked
+
+  - `cargo test`, clippy and fmt pass.
+  - New tests:
+  - `find` against a local server (found at `/v3/api-docs`; not found,
+  with what each place said; nothing listening).
+    - `is_base_url` and `probes`.
+    - The `--allow-host` refusal.
+    - `Store::create` never overwriting.
+    - Init naming and planning.
+  - Against a local FastAPI-shaped server:
+    - `init --dry-run`
+    - `init` writing two tests, then skipping them on a second run
+    - `pepe api BASE --only 'GET /pets'`
+
+
+
+### Other
+
+- *(roadmap)* add upcoming protocol, realism and streaming items, sync shipped versions ([#268](https://github.com/omarmhaimdat/pepe/pull/268))
+
+  ## What
+
+  Updates `ROADMAP.md` with planned items and brings shipped versions up
+  to date:
+
+  - **Scale and operations:** marks **Distributed runs** (`pepe serve` +
+  `pepe worker --join`) shipped in `v0.56.0`; adds **Multi-stage load
+  profiles** (`--stages` / `[stages]`) and **Poisson arrivals**
+  (`--distribution poisson`).
+  - **Analysis and insights:** adds **Streaming and SSE endpoints** (time
+  to first event, inter-event latency, events per second).
+  - **Scenarios and realism:** adds **Response body assertions**
+  (`--assert`), **Richer flows** (think time, cookie jar,
+  `[setup]`/`[teardown]`), **Built-in dynamic variables**, **HAR import**,
+  and **Request bodies from files and multipart uploads**.
+  - **Speed on Linux:** adds **Profile-guided optimization (PGO)**.
+  - **Protocols and network (new section 6b):** adds **HTTP/2 on the load
+  path** (`--http2`), **Enterprise TLS** (`--cacert`, `--cert`, `--key`),
+  and **Host and network overrides** (`--resolve`/`--connect-to`,
+  `--ipv4`/`--ipv6`, `--unix-socket`); updates **Not now** accordingly.
+  - **Shipped versions:** replaces `"next release"` entries with the
+  actual release tags (`v0.44.0` through `v0.55.2`).
+
+  ## Why
+
+  Keeps `ROADMAP.md` accurate as of `v0.61.1` and captures the next set of
+  protocol, load-modeling, and usability work.
+
+  ## Checked
+
+  - Documentation-only change (`ROADMAP.md`); no code, flags, or generated
+  docs modified.
+  - Verified each shipped version tag against `git tag --contains
+  <commit>`.
+
+
+## [0.62.0](https://github.com/omarmhaimdat/pepe/compare/v0.61.1...v0.62.0) - 2026-12-02
+
+### Added
+
+- *(ping)* [**breaking**] a host on its own is pinged with ICMP, as ping does ([#263](https://github.com/omarmhaimdat/pepe/pull/263))
+
+  ## What
+
+  `pepe ping HOST` now sends an ICMP echo, as `ping` does. A URL keeps the
+  five HTTP phases.
+
+  ```bash
+  pepe ping example.com            # ICMP: dns, then the echo's round trip
+  pepe ping https://example.com    # a request, split into five phases
+  pepe ping example.com:8080       # http://, as before
+  pepe ping 10.0.0.0/29            # every host of the range, by ICMP
+  ```
+
+  ```
+  1.1.1.1                  seq=1    reply ttl=50  echo 74.20ms  total 74.43ms  64 B  from 1.1.1.1
+  ```
+
+  - **The echo:** 64 bytes. Its round trip is shown as `echo` on the
+  screen and in the text, and stored as the report's `connect` phase. The
+  reply's TTL is in each ping and in the JSON Lines (`ttl`, added to the
+  schema).
+  - **Privilege:**
+  - macOS and Linux use a datagram ICMP socket, which needs none. On Linux
+  the user's group has to be in `net.ipv4.ping_group_range`, which systemd
+  sets by default.
+    - As root, pepe falls back to a raw socket.
+    - Windows uses `IcmpSendEcho2Ex` / `Icmp6SendEcho2`.
+  - When none of these is allowed, the error says how to allow it, or to
+  ping a URL or use `--tcp`.
+  - **Guardrails:** an ICMP target is checked against `--allow-host`, like
+  a TCP one.
+  - **MCP:** the `ping` tool's description says a host on its own gets
+  ICMP.
+
+  ## Why
+
+  `pepe ping` meant "ping, with HTTP instead of ICMP", so `pepe ping
+  1.1.1.1` was an HTTPS request to `https://1.1.1.1/`. That is surprising
+  for a command called ping. Many hosts worth pinging don't serve HTTP at
+  all.
+
+  ## Breaking
+
+  A target without a scheme or a port used to be `https://HOST/`
+  (`http://` for this machine). It is now an ICMP echo. Write the URL to
+  keep the HTTP ping.
+
+  ## Checked
+
+  - `cargo test` and `cargo clippy --all-targets -D warnings` pass on
+  macOS. `cargo clippy` also passes cross-compiled for
+  `x86_64-pc-windows-gnu`.
+  - Real pings from macOS to `1.1.1.1`, `example.com`, `localhost` and
+  `::1`. An unreachable address reports its error.
+  - Linux has not been run by hand; this PR's CI is the first run there.
+
+
+## [0.61.1](https://github.com/omarmhaimdat/pepe/compare/v0.61.0...v0.61.1) - 2026-12-01
+
+### Fixed
+
+- *(deps)* bump the cargo-minor-patch group with 3 updates ([#261](https://github.com/omarmhaimdat/pepe/pull/261))
+
+
+### Other
+
+- *(nix)* update flake.lock ([#258](https://github.com/omarmhaimdat/pepe/pull/258))
+
+  Automated changes by the
+  [update-flake-lock](https://github.com/DeterminateSystems/update-flake-lock)
+  GitHub Action.
+
+  ```
+  Flake lock file updates:
+
+  • Updated input 'nixpkgs':
+      'github:NixOS/nixpkgs/2786a2a72088ecf32aea5b3ec52099e6a7cff78f?narHash=sha256-f/VVvxf5RsQgWVhUtefoca5ktVg0DA2bnkMOcmSnozo%3D' (2026-11-21)
+    → 'github:NixOS/nixpkgs/e713fda5ec9fad59317d86214b1ee646a11896ea?narHash=sha256-OKvZpNQnLc24N/vuklyiHDYmFT4ZQRb5b3Rovh1/Hkg%3D' (2026-11-29)
+  ```
+
+  ### Running GitHub Actions on this PR
+
+  GitHub Actions will not run workflows on pull requests which are opened
+  by a GitHub Action.
+
+  **To run GitHub Actions workflows on this PR, close and re-open this
+  pull request.**
+
+
+## [0.61.0](https://github.com/omarmhaimdat/pepe/compare/v0.60.0...v0.61.0) - 2026-11-30
+
+### Added
+
+- *(logs)* --serve is the page alone, with a banner and a live line ([#259](https://github.com/omarmhaimdat/pepe/pull/259))
+
+  ## What
+
+  `pepe logs --serve` no longer runs the terminal screen: the web page is
+  the screen. The terminal keeps a banner and one live line:
+
+  ```
+    [Pepe]   pepe logs · stdin
+             live in the browser
+             open a link below; ctrl-c stops
+
+    ➜ http://127.0.0.1:7880/#token=…      this machine
+      http://178.170.49.56:7880/#token=…  eno1
+      http://100.100.86.116:7880/#token=… tailscale0
+      + 8 bridges (docker0, br-c166…, …), same port and token
+
+    ▲ other machines can reach it: the token in the link is what keeps the logs to those who have it
+
+    ● live · 13.9M lines · 13.9M requests · 2 pages open · ctrl-c stops
+  ```
+
+  - A container's bridges (`docker0`, `br-…`, `veth…` and the like) are
+  named in one line instead of a link each.
+  - The links are clickable in terminals that take OSC 8. Colour follows
+  `NO_COLOR` and whether stderr is a terminal.
+  - The countdown, the enter/q prompt and the screen's `w` overlay are
+  gone. Ctrl-C or SIGTERM clears the live line and prints the report, as
+  before.
+
+  It also fixes the page's charts growing on every tick on high-DPI
+  screens. `sizeCanvas` read the chart's height back from its `height`
+  attribute, which setting `cv.height` rewrites. At a pixel ratio of 2 a
+  chart doubled every refresh, at 1.25 it grew by a quarter, and at 1 it
+  held, which is why only some users saw it. The height is now kept in
+  `data-h` the first time.
+
+  ## Why
+
+  With `--serve` the links were buried under eleven lines of interfaces,
+  each repeating the token. Output from a piped process (docker's WARN)
+  broke into the countdown line, and the terminal screen duplicated what
+  the page already shows. Users on Retina and scaled Windows displays
+  reported the page growing without end.
+
+  ## Checked
+
+  - `cargo test` (466 passed), `cargo clippy --all-targets -- -D
+  warnings`, `cargo fmt --check`
+  - `UPDATE_CONTRIB=1 cargo test contrib` and `python3
+  site/build-docs.py`; the regenerated files are in the PR
+  - The banner and live line run under a pseudo-terminal against a local
+  access log; Ctrl-C clears the line and prints the report
+  - The page at a device pixel ratio of 2: the requests-a-second chart
+  held at 260px and the page height at 1624px over 15 seconds of ticks
+
+
+## [0.60.0](https://github.com/omarmhaimdat/pepe/compare/v0.59.0...v0.60.0) - 2026-11-27
+
+### Added
+
+- *(logs)* --serve lists every interface's link, waits for enter, w shows them again ([#256](https://github.com/omarmhaimdat/pepe/pull/256))
+
+## [0.59.0](https://github.com/omarmhaimdat/pepe/compare/v0.58.2...v0.59.0) - 2026-11-27
+
+### Added
+
+- *(logs)* --serve, the logs screen as a live web page ([#249](https://github.com/omarmhaimdat/pepe/pull/249))
+
+  `pepe logs --serve [ADDR]` serves the logs screen in a browser, live, in
+  the front page's look.
+
+  ```bash
+  pepe logs /var/log/nginx/access.log /var/log/nginx/error.log --serve              # 127.0.0.1:7880
+  pepe logs /var/log/nginx/access.log --serve 0.0.0.0:7880 --fail-if '5xx > 2%'     # from elsewhere
+  ```
+
+  **The page**
+  - The server in a word (`nginx is busy`) as the front page's selected
+  word, gold when degraded and red when failing, with Pepe's face for it,
+  plus a sentence: the rate, against a usual minute, 5xx and p99.
+  - The screen's cards (now, a usual minute, the busiest, failing now,
+  request time, in all), with sparklines.
+  - The findings and each `--fail-if`, held or crossed. A finding about a
+  path holds the page to it.
+  - The same five tabs and keys (`1`–`5`, `/`, `esc`):
+  - **Dashboard:** requests a second over 5 minutes, status codes, busiest
+  paths, the error log.
+  - **Traffic:** by minute, hour or day; a held path's minutes and codes.
+    - **Paths:** every path, sortable and filterable.
+    - **Errors:** what the error log says, and which paths answer 5xx.
+    - **Log:** the lines, filtered by 4xx, 5xx, the error log or words.
+  - Light and dark, the front page's tokens, Geist. No script from
+  anywhere else, and text is never set as markup.
+
+  **Running it**
+  - At a terminal the screen runs as well and the page is opened in the
+  browser.
+  - Without a terminal (a service, a container) the logs are followed
+  until stopped, then the report is printed.
+  - The link carries a token after `#`, made at start, and every API call
+  needs it, since logs hold addresses and paths. Off loopback, pepe says
+  the page can be reached from other machines.
+
+  **Cost** (`bench/logs-serve.sh`, M4 Pro, release build)
+
+  | | req/s | CPU | a page gets |
+  | --- | ---: | ---: | ---: |
+  | nobody looking | 400 | 1.0 ms/s | |
+  | one page | 400 | 1.7 ms/s | 2.0 KB/s |
+  | ten pages | 400 | 1.7 ms/s | 2.0 KB/s each |
+  | one, on the log tab | 400 | 2.0 ms/s | 7.3 KB/s |
+  | nobody looking | 4,000 | 3.0 ms/s | |
+  | ten pages | 4,000 | 4.7 ms/s | 1.6 KB/s each |
+
+  - **Nobody looking:** no tick runs at all.
+  - **While someone looks:** one tick a second takes what the page shows
+  and sends only the parts that changed, about 860 bytes in a steady
+  second. The 30 s averages above reach 2 KB/s because they include
+  outages.
+  - **Ten pages cost what one does:** the step is written once, and the
+  same bytes go to every page that is up to date. A page that fell behind
+  gets what it missed, so nothing queues.
+  - **Paths, slots, causes and a held path:** built when asked, at most
+  once a tick however many pages ask.
+  - **Log lines:** read from the reader only while a page shows the Log
+  tab, filtered on the server, and gzip'd: 36 KB/s as plain JSON, 7 KB/s
+  as sent.
+
+  **The verdict, every second.** Most of the tick was
+  `logs_verdict::findings`, which the terminal screen also runs every
+  second. On a three-day log (1.96M lines, 41,656 clients), the tick's
+  time under the lock went from 7.45 ms to 3.24 ms (median of nine):
+  - A path's minutes are now `Counts`, without the 176 latency buckets a
+  `Row` carries.
+  - `path_rows` and `path_counts` read the minute keys without copying
+  every minute's `Slot`.
+  - `Top::top` finds the n-th largest count before gathering names.
+
+  The JSON report is the same to the byte before and after, on the log cut
+  at four points. Two of those points are inside the outage, where the
+  per-path 5xx findings fire.
+
+  **Checked**
+  - `cargo test` passes: 465.
+  - `cargo +1.98 clippy --all-targets -D warnings` and `cargo fmt --check`
+  are clean.
+  - Driven in a browser against a live generated log: every tab, the 5xx
+  filter, and an outage appearing as a finding live.
+
+
+
+### Fixed
+
+- *(release)* keep Dependabot's upstream changelogs out of the release notes ([#254](https://github.com/omarmhaimdat/pepe/pull/254))
+
+  The v0.58.2 release failed to publish to Docker, Homebrew, PyPI and npm:
+  https://github.com/omarmhaimdat/pepe/actions/runs/45973091177
+
+
+## [0.58.2](https://github.com/omarmhaimdat/pepe/compare/v0.58.1...v0.58.2) - 2026-11-27
+
+### Fixed
+
+- *(deps)* bump the cargo-minor-patch group across 1 directory with 8 updates ([#252](https://github.com/omarmhaimdat/pepe/pull/252))
+
+  clap 4.6.9, webpki-roots 1.0.12, hyper 1.13.0, bytes 1.12.2, toml 1.2.2,
+  flate2 1.1.11, clap_complete 4.6.12, clap_mangen 0.3.4.
+
+### Other
+
+- bump cachix/install-nix-action from 31 to 32 in the github-actions group across 1 directory ([#248](https://github.com/omarmhaimdat/pepe/pull/248))
+- *(nix)* update flake.lock ([#244](https://github.com/omarmhaimdat/pepe/pull/244))
+
+## [0.58.1](https://github.com/omarmhaimdat/pepe/compare/v0.58.0...v0.58.1) - 2026-11-27
+
+### Fixed
+
+- *(ci)* clear the audit, build Apple Silicon on macos-15, give Windows 8 MiB of stack ([#250](https://github.com/omarmhaimdat/pepe/pull/250))
+
+  Every open PR (#248, #247, #244) fails CI for reasons that live on
+  master, plus one that #247 brings in.
+
+  **Audit.** New advisories against crates in master's `Cargo.lock`.
+  Bumped:
+  - `quinn-proto` 0.11.18 → 0.11.19 (RUSTSEC-2026-0524, -0523)
+  - `quinn-udp` 0.5.15 → 0.5.16 (RUSTSEC-2026-0538)
+  - `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592); needs Rust 1.63, so the MSRV
+  holds
+  - `rustix` 1.1.5 → 1.1.6 (RUSTSEC-2026-0486, unsound)
+
+  `cargo audit --deny warnings` passes on `Cargo.lock` and
+  `bench/server/Cargo.lock`.
+
+  **aarch64-apple-darwin build.** Cancelled before starting: *"The
+  configuration 'macos-14-arm64-us-default' is not supported"*. dist 0.33
+  picks `macos-14`; `dist-workspace.toml` now names `macos-15`.
+  `release.yml` takes the runner from `dist plan`, so it needs no
+  regeneration.
+
+  **Windows stack overflow ([#247](https://github.com/omarmhaimdat/pepe/pull/247)).** With clap 4.6.9,
+  `target\debug\pepe.exe --version` overflows the stack. pepe runs on the
+  main thread (a current-thread runtime), which Windows gives 1 MiB. A new
+  `build.rs` asks the linker for 8 MiB, as Linux and macOS have, for the
+  binary only, on msvc and gnu. In `build.rs` rather than
+  `.cargo/config.toml` so `cargo install pepe` gets it too.
+
+  This branch keeps master's clap, so its own Windows job won't show the
+  overflow; #247 passing after a rebase is the check.
+
+
 ## [0.58.0](https://github.com/omarmhaimdat/pepe/compare/v0.57.0...v0.58.0) - 2026-10-29
 
 ### Added

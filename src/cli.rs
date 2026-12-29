@@ -67,6 +67,17 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PER_SECOND")]
     pub rate: Option<f64>,
 
+    /// Arrival spacing under `--rate`: `uniform` (evenly spaced, default)
+    /// or `poisson` (exponential inter-arrival times)
+    #[arg(long, global = true, default_value_t = crate::load::Distribution::Uniform, value_name = "MODE")]
+    pub distribution: crate::load::Distribution,
+
+    /// Multi-stage load profile: comma-separated `DURATION:TARGET` stages
+    /// ramping concurrency (e.g. `30s:50,2m:50,30s:200,30s:0`) or arrival
+    /// rate (e.g. `30s:100/s,2m:500/s`); repeat for more
+    #[arg(long, global = true, value_name = "STAGES")]
+    pub stages: Vec<String>,
+
     /// HTTP request body
     #[arg(short = 'd', long, global = true)]
     pub body: Option<String>,
@@ -94,6 +105,22 @@ pub struct Cli {
     /// Prevent http redirects
     #[arg(long, global = true)]
     pub disable_redirects: bool,
+
+    /// Measure Server-Sent Events and streaming responses: reports time to
+    /// first event (TTFE), inter-event latency, and events per second
+    #[arg(long, global = true)]
+    pub sse: bool,
+
+    /// Send requests over HTTP/2 (ALPN over TLS, prior-knowledge h2c over
+    /// plain HTTP), multiplexing up to `--http2-max-streams` requests per
+    /// connection
+    #[arg(long, global = true)]
+    pub http2: bool,
+
+    /// Maximum concurrent HTTP/2 streams multiplexed on one connection
+    /// (default 100; implies `--http2`)
+    #[arg(long, global = true, value_name = "N")]
+    pub http2_max_streams: Option<u32>,
 
     /// Output results in JSON format
     #[arg(long, global = true)]
@@ -136,7 +163,8 @@ pub struct Cli {
     /// Write the report to FILE as well, in the format its extension says:
     /// .html a self-contained page (curves, thresholds, the last run),
     /// .json the report, .md a summary for a PR, .txt what pepe prints,
-    /// .csv the run's numbers a row a second; repeat for more
+    /// .csv the run's numbers a row a second, .xml each threshold a test
+    /// (JUnit, for CI); repeat for more
     #[arg(long, global = true, value_name = "FILE")]
     pub export: Vec<std::path::PathBuf>,
 
@@ -157,6 +185,13 @@ pub struct Cli {
     /// report last
     #[arg(long, global = true, value_name = "FILE")]
     pub events: Option<std::path::PathBuf>,
+
+    /// Write every request to FILE as the run goes, a CSV line each: when
+    /// it went out, the endpoint or step, the status, the latency and its
+    /// phases, the bytes, why it failed. For a spreadsheet or a notebook;
+    /// --export .csv is a row a second
+    #[arg(long, global = true, value_name = "FILE")]
+    pub requests_csv: Option<std::path::PathBuf>,
 
     /// The report keeps the latency's histogram whole
     /// (`summary.latency.histogram_us`), for a server to add workers'
@@ -201,6 +236,12 @@ pub struct Cli {
     /// too. (pepe ping has --slo for the same.)
     #[arg(long, global = true, value_name = "CONDITION")]
     pub fail_if: Vec<String>,
+
+    /// Assert every response body matches this check, or count the request
+    /// as a failure: 'contains:ok', 'regex:"status":"ok"',
+    /// 'json:$.status == ok', or 'json:$.data.id'; repeat for more
+    #[arg(long, global = true, value_name = "ASSERTION")]
+    pub assert: Vec<String>,
 
     /// Serve the live numbers for Prometheus at http://ADDR/metrics while
     /// the run goes, e.g. :9100 or 127.0.0.1:9100, so a soak run or a long
@@ -298,7 +339,7 @@ pub struct CompletionsArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
-    /// Ping a URL: a request a second, each split into DNS, connect, TLS, first byte and download, on a graph
+    /// Ping a host (ICMP) or a URL (a request a second, split into DNS, connect, TLS, first byte and download), on a graph
     Ping(PingArgs),
     /// Raise the load step by step to find where the target stops keeping up
     Ramp(RampArgs),
@@ -310,6 +351,8 @@ pub enum Command {
     History(HistoryArgs),
     /// Load-test every endpoint of an OpenAPI spec
     Api(ApiArgs),
+    /// Write a saved test per endpoint of an OpenAPI spec into .pepe/tests/, to start a project's tests from
+    Init(InitArgs),
     /// Run a sequence of requests from a flow file, each step fed by the last
     Flow(FlowArgs),
     /// Send the URLs of an access log in their real proportions
@@ -330,19 +373,19 @@ pub enum Command {
     Completions(CompletionsArgs),
     /// Connect pepe to Slack from here, so --slack keeps a message there up to date as a run goes
     Slack(SlackArgs),
-    /// Turn a JSON report into a page, a Markdown summary, text or CSV
+    /// Turn a JSON report into a page, a Markdown summary, text, CSV or JUnit XML
     Export(ExportArgs),
 }
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Default)]
 pub struct ExportArgs {
-    /// The JSON report: a run's (--json, --snapshot, a recorded run), a ramp's or a ping's
+    /// The JSON report: a run's (--json, --snapshot, a recorded run), a ramp's, a ping's, or pepe logs' (as .xml)
     #[arg(value_name = "REPORT")]
     pub report: std::path::PathBuf,
     /// Where it goes, its format from its extension; beside the report by default
     #[arg(short, long, value_name = "FILE")]
     pub out: Option<std::path::PathBuf>,
-    /// The format when -o doesn't say: html (the default), json, md, txt, csv, or all
+    /// The format when -o doesn't say: html (the default), json, md, txt, csv, xml (JUnit), or all
     #[arg(long, value_name = "FORMAT")]
     pub to: Option<String>,
     /// Open it once written
@@ -447,9 +490,10 @@ impl PingArgs {
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Default)]
 pub struct PingArgs {
-    /// What to ping: URLs or hosts (https unless a port is given),
-    /// host:port, aws:REGION, a range like 10.0.0.0/29, or commands with
-    /// --cmd; several are graphed together
+    /// What to ping: a host (an ICMP echo, as ping does), a URL (HTTP),
+    /// host:port (http), aws:REGION, a range like 10.0.0.0/29 (ICMP) or
+    /// 10.0.0.0/29:8080, or commands with --cmd; several are graphed
+    /// together
     pub targets: Vec<String>,
 
     /// Time between pings, e.g. 1s, 500ms, 2m
@@ -669,6 +713,12 @@ pub struct LogsArgs {
     /// past isn't followed.
     #[arg(long, value_name = "TIME")]
     pub until: Option<String>,
+
+    /// Serve the screen as a web page, live, at ADDR (127.0.0.1:7880 when
+    /// none is given): the link printed carries the token that opens it.
+    /// The page is the screen: the logs are followed until stopped.
+    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = crate::serve::logs::DEFAULT_LISTEN)]
+    pub serve: Option<String>,
 }
 
 #[derive(clap::Args, Debug, Clone, PartialEq)]
@@ -781,8 +831,63 @@ pub struct ApiArgs {
     pub include_writes: bool,
 }
 
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct InitArgs {
+    /// The OpenAPI spec: a file, a URL, or the app's base URL to look for
+    /// it under, as in `pepe init http://localhost:8000`
+    pub spec: String,
+
+    /// Base URL the tests send to, instead of the spec's server
+    #[arg(long)]
+    pub server: Option<String>,
+
+    /// Only the endpoints with this tag, e.g. --tag Billing
+    #[arg(long)]
+    pub tag: Vec<String>,
+
+    /// Only the endpoints matching this, e.g. 'GET /pets*' or '/pets/*'
+    #[arg(long)]
+    pub only: Vec<String>,
+
+    /// Leave out endpoints matching this
+    #[arg(long)]
+    pub skip: Vec<String>,
+
+    /// A parameter's value, written into the tests: --set id=42
+    #[arg(long = "set", value_name = "NAME=VALUE")]
+    pub set: Vec<String>,
+
+    /// Write tests for POST, PUT, PATCH and DELETE too, not only reads
+    #[arg(long)]
+    pub include_writes: bool,
+}
+
 impl Cli {
     pub fn validate(&mut self) -> Result<(), Error> {
+        for spec in &self.assert {
+            crate::assert::Assertion::parse(spec).map_err(|e| {
+                Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    format!("--assert {spec:?}: {e}"),
+                )
+            })?;
+        }
+        if !self.stages.is_empty() {
+            crate::stages::parse_stages(&self.stages).map_err(|e| {
+                Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    format!("--stages: {e}"),
+                )
+            })?;
+        }
+        if let Some(streams) = self.http2_max_streams {
+            if streams == 0 {
+                return Err(Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    "--http2-max-streams 0: must be at least 1, as in --http2-max-streams 100",
+                ));
+            }
+        }
         if let Some(warmup) = &self.warmup {
             Self::parse_duration_for("--warmup", warmup)?;
         }
@@ -1238,6 +1343,9 @@ impl Cli {
         if let Some(path) = &self.snapshot {
             flag("--snapshot", &path.display().to_string());
         }
+        if let Some(path) = &self.requests_csv {
+            flag("--requests-csv", &path.display().to_string());
+        }
         if self.method != defaults.method {
             flag("-m", &self.method);
         }
@@ -1263,10 +1371,15 @@ impl Cli {
             (self.disable_redirects, "--disable-redirects"),
             (self.disable_keepalive, "--disable-keepalive"),
             (self.disable_compression, "--disable-compression"),
+            (self.http2 || self.http2_max_streams.is_some(), "--http2"),
         ] {
             if on {
                 parts.push(name.to_string());
             }
+        }
+        if let Some(streams) = self.http2_max_streams {
+            parts.push("--http2-max-streams".to_string());
+            parts.push(streams.to_string());
         }
         parts.extend(switches.iter().map(|s| s.to_string()));
         parts.extend(slack_flags);
@@ -1303,6 +1416,18 @@ impl Cli {
                 None => crate::request::IDLE_CONNECTIONS,
             },
             allowed_hosts: crate::guard::Guard::of(self).hosts,
+            sse: self.sse,
+            assertions: std::sync::Arc::new(
+                self.assert
+                    .iter()
+                    .filter_map(|s| crate::assert::Assertion::parse(s).ok())
+                    .collect(),
+            ),
+            http2: self.http2 || self.http2_max_streams.is_some(),
+            http2_max_streams: self
+                .http2_max_streams
+                .unwrap_or(crate::h2_load::DEFAULT_MAX_STREAMS)
+                .max(1),
         }
     }
 
@@ -1314,6 +1439,14 @@ impl Cli {
             .and_then(|d| Self::parse_duration(d).ok())
             .map(std::time::Duration::from_millis)
             .filter(|d| !d.is_zero())
+    }
+
+    /// `--stages`, parsed (already validated by `validate`)
+    pub fn parsed_stages(&self) -> Option<Vec<crate::stages::Stage>> {
+        if self.stages.is_empty() {
+            return None;
+        }
+        crate::stages::parse_stages(&self.stages).ok()
     }
 
     pub fn run_duration(&self) -> Option<std::time::Duration> {
@@ -1767,7 +1900,7 @@ mod tests {
             "{bare}"
         );
         assert!(
-            bare.contains("ping, ramp, compare, rerun, history, api, flow"),
+            bare.contains("ping, ramp, compare, rerun, history, api, init, flow"),
             "{bare}"
         );
         assert!(bare.contains("pepe self-update"), "{bare}");

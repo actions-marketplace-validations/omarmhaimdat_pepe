@@ -769,29 +769,30 @@ impl LogsScreen {
             self.render_picker(f, area, &stats);
         }
         if self.show_help {
+            let rows = vec![
+                ("tab ← →", "next or previous view; 1-5 pick one"),
+                ("m h d", "traffic per minute, hour or day; g goes round"),
+                ("↑ ↓ / j k", "pick a slot, a message or a line"),
+                ("PgUp PgDn", "ten at a time; home and end, the ends"),
+                (
+                    "↑ ↓ enter",
+                    "dashboard: pick a finding and open what it is about",
+                ),
+                ("s", "paths: most requested, most 5xx, most 4xx, slowest"),
+                ("p", "hold the traffic and the log to one path"),
+                ("l", "traffic: the held path's lines"),
+                ("c", "let go of the path and the log's filters"),
+                ("x", "log: only failed requests and error log lines"),
+                ("/", "log: search the lines; c clears the filters"),
+                ("enter", "log: everything read from the picked line"),
+                ("esc", "let go of the pick, then quit"),
+                ("?", "close this help"),
+                ("q", "quit"),
+            ];
             help(
                 f,
                 area,
-                &[
-                    ("tab ← →", "next or previous view; 1-5 pick one"),
-                    ("m h d", "traffic per minute, hour or day; g goes round"),
-                    ("↑ ↓ / j k", "pick a slot, a message or a line"),
-                    ("PgUp PgDn", "ten at a time; home and end, the ends"),
-                    (
-                        "↑ ↓ enter",
-                        "dashboard: pick a finding and open what it is about",
-                    ),
-                    ("s", "paths: most requested, most 5xx, most 4xx, slowest"),
-                    ("p", "hold the traffic and the log to one path"),
-                    ("l", "traffic: the held path's lines"),
-                    ("c", "let go of the path and the log's filters"),
-                    ("x", "log: only failed requests and error log lines"),
-                    ("/", "log: search the lines; c clears the filters"),
-                    ("enter", "log: everything read from the picked line"),
-                    ("esc", "let go of the pick, then quit"),
-                    ("?", "close this help"),
-                    ("q", "quit"),
-                ],
+                &rows,
                 &[
                     format!(
                         "Now is the last {} of the log's own times.",

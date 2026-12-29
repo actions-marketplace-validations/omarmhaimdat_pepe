@@ -47,22 +47,29 @@ In the dashboard, `space` pauses, `+` and `-` change concurrency, `tab` switches
 | `--disable-compression` | | Don't ask for gzip |
 | `--disable-keepalive` | | Open a new connection for every request |
 | `--disable-redirects` | | Don't follow redirects |
+| `--sse` | | Measure Server-Sent Events and streaming responses (TTFE, inter-event latency, events/s) |
+| `--http2` | | Send requests over HTTP/2 (ALPN over TLS, prior-knowledge `h2c` over plain HTTP) |
+| `--http2-max-streams <N>` | 100 | Maximum concurrent HTTP/2 streams multiplexed on one connection (implies `--http2`) |
 | `--warmup <TIME>` | | Send for this long before counting anything ([Warm-up](#warm-up)) |
 | `--threads <N\|auto>` | 1 | Threads sending requests; `auto` adds them as they're needed ([Threads](#threads)) |
 | `--rate <PER_SECOND>` | | Start this many requests a second, spread evenly ([Arrival rate](#arrival-rate)) |
+| `--distribution <MODE>` | `uniform` | Arrival spacing under `--rate`: `uniform` or `poisson` (exponential inter-arrival times) |
+| `--stages <STAGES>` | | Multi-stage profile: `DURATION:TARGET` list ramping concurrency (`30s:50,2m:50,30s:0`) or rate (`30s:100/s,2m:500/s`) |
 | `--curl` | | Read the request from a curl command ([A curl command](#a-curl-command)) |
 | `-i`, `--setup` | | Open the setup screen filled in from the flags |
 | `--json` | | No dashboard: run to completion and print a JSON report ([Output](output.md)) |
 | `--snapshot <FILE>` | | Write the JSON report so far to this file every minute ([Soak runs](#soak-runs)) |
 | `--metrics <ADDR>` | | Serve the live numbers for Prometheus at `http://ADDR/metrics` ([Output](output.md#prometheus-metrics)) |
 | `--fail-if <CONDITION>` | | Exit 4 when the run crosses it: `'p99 > 300ms'`, `'errors > 1%'` ([Output](output.md#thresholds-that-fail-ci)) |
+| `--assert <ASSERTION>` | | Assert every response body matches: `'contains:ok'`, `'regex:...'`, `'json:$.status == ok'`, `'json:$.data.id'`; repeat for more |
 | `--config <FILE>` | `./pepe.toml` if present | Read settings from a file ([Config file](#config-file)) |
 | `--write-config <FILE>` | | Write the settings as given to a file and exit |
 | `--trace-header <NAME>` | | Response header holding the request id, if not one of the usual ones |
 | `--vars <FILE>` | | Fill the `{{holes}}` in the URL, headers and body from a CSV file, a row a request |
 | `--webhook <URL>` | | Send the verdict to Slack, Discord, Teams, Google Chat or any URL when the run ends ([Webhooks](webhooks.md)) |
 | `--webhook-on <EVENTS>` | `end` | When: `start`, `progress`, `anomaly`, `end`, `fail` |
-| `--export <FILE>` | | Write the report there too, as its extension says: `.html` page, `.json`, `.md` summary, `.txt`, `.csv` ([Exports](output.md#exports)) |
+| `--export <FILE>` | | Write the report there too, as its extension says: `.html` page, `.json`, `.md` summary, `.txt`, `.csv`, `.xml` JUnit ([Exports](output.md#exports)) |
+| `--requests-csv <FILE>` | | Write every request to a CSV file as the run goes, a line each ([Every request](output.md#every-request)) |
 | `--slack[=CHANNEL]` | | One Slack message kept up to date as the run goes; `pepe slack connect` first ([Slack](webhooks.md#slack-live)) |
 
 The full list, including every subcommand's own flags, is in the [command reference](reference.md).
@@ -302,6 +309,87 @@ The service needs W3C trace context propagation, which OpenTelemetry SDKs have o
 ## What pepe measures
 
 Min, max, mean, median, p90, p95, p99 and standard deviation of latency, and where that time goes: opening connections (TCP and TLS, once per connection), waiting for the first byte, and downloading the body, each with its own percentiles; requests per second and bytes per second; total data transferred; the error rate, with failures counted separately as non-2xx responses, connection errors and timeouts, and grouped by cause with the first response body of each, so the verdict says what a 503 actually said; status codes; cache hit rate from `X-Cache`, `CF-Cache-Status`, `X-Vercel-Cache` and similar headers; DNS lookup time, sampled once a second; `Server-Timing` segments, added up and held against the latency measured here; and the request ids the backend gave the slowest responses, from `X-Request-Id`, `traceparent`, `CF-Ray`, `X-Amzn-Trace-Id` and other common headers, or the one named with `--trace-header`.
+
+### Server-Timing
+
+A `Server-Timing` header on each response lets the verdict say how much of the latency was the server's own, against the network and the queue in front of it. pepe adds the segments up, so they mustn't overlap: one `app` around the whole request is the simplest, or `db` and `app` with `app` leaving the database out. A few lines per framework, each added first so it times the rest:
+
+FastAPI:
+
+```python
+import time
+
+@app.middleware("http")
+async def server_timing(request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    response.headers["Server-Timing"] = f"app;dur={(time.perf_counter() - start) * 1000:.1f}"
+    return response
+```
+
+Django, first in `MIDDLEWARE`:
+
+```python
+import time
+
+def server_timing(get_response):
+    def middleware(request):
+        start = time.perf_counter()
+        response = get_response(request)
+        response["Server-Timing"] = f"app;dur={(time.perf_counter() - start) * 1000:.1f}"
+        return response
+    return middleware
+```
+
+Express or NestJS, before the routes (`app.use` in `main.ts`); the header goes on as the response starts:
+
+```js
+app.use((req, res, next) => {
+  const start = process.hrtime.bigint();
+  const writeHead = res.writeHead;
+  res.writeHead = function (...args) {
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    res.setHeader('Server-Timing', `app;dur=${ms.toFixed(1)}`);
+    return writeHead.apply(this, args);
+  };
+  next();
+});
+```
+
+Spring Boot; the wrapper holds the body back so the header can still be set:
+
+```java
+@Component
+@Order(Ordered.HIGHEST_PRECEDENCE)
+public class ServerTiming extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+            FilterChain chain) throws ServletException, IOException {
+        long start = System.nanoTime();
+        var wrapped = new ContentCachingResponseWrapper(response);
+        chain.doFilter(request, wrapped);
+        wrapped.setHeader("Server-Timing", String.format(Locale.ROOT, "app;dur=%.1f",
+                (System.nanoTime() - start) / 1e6));
+        wrapped.copyBodyToResponse();
+    }
+}
+```
+
+ASP.NET Core, first in `Program.cs`:
+
+```csharp
+app.Use(async (context, next) =>
+{
+    var start = Stopwatch.GetTimestamp();
+    context.Response.OnStarting(() =>
+    {
+        var ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        context.Response.Headers["Server-Timing"] = $"app;dur={ms.ToString("F1", CultureInfo.InvariantCulture)}";
+        return Task.CompletedTask;
+    });
+    await next();
+});
+```
 
 ## When the run ends
 

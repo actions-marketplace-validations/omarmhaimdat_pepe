@@ -7,6 +7,7 @@ pub mod api;
 pub mod compare;
 pub mod flow;
 pub mod history;
+pub mod init;
 pub mod logs;
 pub mod ping;
 pub mod ramp;
@@ -29,9 +30,24 @@ use crate::{
 };
 
 pub(crate) fn plan(args: &Cli) -> Plan {
+    if let Some(stages) = args.parsed_stages() {
+        return Plan::Duration(crate::stages::total_duration(&stages));
+    }
     match args.run_duration() {
         Some(duration) => Plan::Duration(duration),
         None => Plan::Count(args.number as u64),
+    }
+}
+
+/// Apply warmup, arrival distribution, rate, and multi-stage profiles to a load
+pub(crate) fn apply_pacing(load: &LoadHandle, args: &Cli) {
+    if let Some(warmup) = args.warmup() {
+        load.set_warmup(warmup);
+    }
+    load.set_distribution(args.distribution);
+    load.set_rate(args.rate);
+    if let Some(stages) = args.parsed_stages() {
+        load.set_stages(stages, args.concurrency, args.rate);
     }
 }
 
@@ -54,17 +70,14 @@ pub(crate) fn start_load(
     args: &Cli,
     previews: bool,
 ) -> Result<(LoadHandle, Arc<request::ConnectTimes>), PepeError> {
-    let (load, connects) = start_requests(
-        args,
-        args.concurrency as usize,
-        args.concurrency as usize,
-        plan(args),
-        previews,
-    )?;
-    if let Some(warmup) = args.warmup() {
-        load.set_warmup(warmup);
-    }
-    load.set_rate(args.rate);
+    let peak = args
+        .parsed_stages()
+        .and_then(|s| crate::stages::peak_concurrency(&s))
+        .unwrap_or(args.concurrency)
+        .max(args.concurrency) as usize;
+    let (load, connects) =
+        start_requests(args, peak, args.concurrency as usize, plan(args), previews)?;
+    apply_pacing(&load, args);
     Ok((load, connects))
 }
 
@@ -80,7 +93,8 @@ pub(crate) fn start_requests(
     let Some((vars, fill)) = args.rows()? else {
         let request = args.request()?;
         let (clients, connects) = clients_for(&request, args, peak)?;
-        let load = load::start(clients, request, concurrency, plan, previews);
+        let mut load = load::start(clients, request, concurrency, plan, previews);
+        log_requests(args, &mut load, Vec::new())?;
         return Ok((load, connects));
     };
     // The clients' shared headers are the first row's; each row keeps
@@ -106,8 +120,27 @@ pub(crate) fn start_requests(
         });
     }
     drop(vars);
-    let load = load::start_targets(clients, targets, concurrency, plan, previews);
+    let mut load = load::start_targets(clients, targets, concurrency, plan, previews);
+    log_requests(args, &mut load, Vec::new())?;
     Ok((load, connects))
+}
+
+/// `--requests-csv FILE`: every request of the load from now on, a line
+/// each; `names` are its endpoints' or steps' names, by their number
+pub(crate) fn log_requests(
+    args: &Cli,
+    load: &mut LoadHandle,
+    names: Vec<String>,
+) -> Result<(), PepeError> {
+    let Some(path) = &args.requests_csv else {
+        return Ok(());
+    };
+    load.log_requests(path, names).map_err(|e| {
+        PepeError::IoError(std::io::Error::new(
+            e.kind(),
+            format!("--requests-csv {}: {e}", path.display()),
+        ))
+    })
 }
 
 /// How often the `--json` modes collect results (see `LoadHandle::drain`)
@@ -596,13 +629,17 @@ pub(crate) fn export_report(what: &cli::ExportArgs) -> Result<(), String> {
     if report.get("summary").is_none()
         && report.get("steps").is_none()
         && report.get("targets").is_none()
+        && !crate::export::is_logs(&report)
     {
         return Err(format!(
-            "{} is no run's, ramp's or ping's report",
+            "{} is no run's, ramp's, ping's or logs' report",
             what.report.display()
         ));
     }
+    // nginx's logs have their tests, and nothing else to export
+    let logs = crate::export::is_logs(&report);
     let formats: Vec<Format> = match (what.to.as_deref(), &what.out) {
+        (Some("all") | None, None) if logs => vec![Format::Junit],
         (Some("all"), _) => Format::ALL
             .into_iter()
             .filter(|f| *f != Format::Json && !(*f == Format::Html && report["mode"] == "ping"))

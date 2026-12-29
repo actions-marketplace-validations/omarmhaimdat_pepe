@@ -45,6 +45,12 @@ pub struct Config {
     /// `--rate`: requests started per second
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<f64>,
+    /// `--distribution`: `uniform` or `poisson`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<crate::load::Distribution>,
+    /// `[[stages]]`: multi-stage load profile
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages: Option<Vec<crate::stages::StageConfig>>,
     /// `--warmup`, e.g. "5s"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warmup: Option<String>,
@@ -82,8 +88,23 @@ pub struct Config {
     /// false: `--disable-redirects`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirects: Option<bool>,
+    /// `--sse`: measure SSE / streaming event timing
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sse: Option<bool>,
+    /// `--http2`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http2: Option<bool>,
+    /// `--http2-max-streams`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http2_max_streams: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<PathBuf>,
+    /// `--requests-csv`: every request, a line each
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests_csv: Option<PathBuf>,
+    /// `--assert`: response body assertions checked on every response
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assert: Option<Vec<String>>,
     /// `--allow-host`: the hosts a run may be pointed at
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_host: Option<Vec<String>>,
@@ -259,6 +280,8 @@ impl Config {
             timeout,
             threads,
             rate,
+            distribution,
+            stages,
             warmup,
             trace_header,
             webhook,
@@ -268,7 +291,12 @@ impl Config {
             compression,
             keep_alive,
             redirects,
+            sse,
+            http2,
+            http2_max_streams,
             snapshot,
+            requests_csv,
+            assert,
             allow_host,
             ping
         );
@@ -370,6 +398,18 @@ impl Config {
         if cli.rate.is_none() {
             cli.rate = self.rate;
         }
+        if let (Some(dist), false) = (self.distribution, typed("distribution")) {
+            cli.distribution = dist;
+        }
+        if let (Some(stages), true) = (&self.stages, cli.stages.is_empty()) {
+            let mut specs = Vec::with_capacity(stages.len());
+            for s in stages {
+                if let Ok(spec) = s.to_spec() {
+                    specs.push(spec);
+                }
+            }
+            cli.stages = specs;
+        }
         if cli.warmup.is_none() {
             cli.warmup = self.warmup.clone();
         }
@@ -391,10 +431,16 @@ impl Config {
         if cli.snapshot.is_none() {
             cli.snapshot = self.snapshot.clone();
         }
+        if cli.requests_csv.is_none() {
+            cli.requests_csv = self.requests_csv.clone();
+        }
         // The guardrails: the file's hold, and the command line can only
         // tighten them (see `hold`)
         if let (Some(hosts), true) = (&self.allow_host, cli.allow_host.is_empty()) {
             cli.allow_host = hosts.clone();
+        }
+        if let (Some(assertions), true) = (&self.assert, cli.assert.is_empty()) {
+            cli.assert = assertions.clone();
         }
         hold(cli, std::slice::from_ref(self));
         // Flags can only be switched on from the command line, so an "on"
@@ -403,6 +449,11 @@ impl Config {
         cli.disable_compression |= self.compression == Some(false);
         cli.disable_keepalive |= self.keep_alive == Some(false);
         cli.disable_redirects |= self.redirects == Some(false);
+        cli.sse |= self.sse.unwrap_or(false);
+        cli.http2 |= self.http2.unwrap_or(false);
+        if cli.http2_max_streams.is_none() {
+            cli.http2_max_streams = self.http2_max_streams;
+        }
 
         if let (Some(Command::Ping(ping)), Some(file)) = (&mut cli.command, &self.ping) {
             if let (Some(targets), true) = (&file.targets, ping.targets.is_empty()) {
@@ -524,6 +575,13 @@ impl Config {
             timeout: (cli.timeout != defaults.timeout).then_some(cli.timeout),
             threads: cli.threads,
             rate: cli.rate,
+            distribution: (cli.distribution != crate::load::Distribution::Uniform)
+                .then_some(cli.distribution),
+            stages: cli.parsed_stages().map(|s| {
+                s.iter()
+                    .map(crate::stages::StageConfig::from_stage)
+                    .collect()
+            }),
             warmup: cli.warmup.clone(),
             trace_header: cli.trace_header.clone(),
             vars: cli.vars.clone(),
@@ -535,7 +593,12 @@ impl Config {
             compression: cli.disable_compression.then_some(false),
             keep_alive: cli.disable_keepalive.then_some(false),
             redirects: cli.disable_redirects.then_some(false),
+            sse: cli.sse.then_some(true),
+            http2: (cli.http2 || cli.http2_max_streams.is_some()).then_some(true),
+            http2_max_streams: cli.http2_max_streams,
             snapshot: cli.snapshot.clone(),
+            requests_csv: cli.requests_csv.clone(),
+            assert: (!cli.assert.is_empty()).then(|| cli.assert.clone()),
             allow_host: (!cli.allow_host.is_empty()).then(|| cli.allow_host.clone()),
             max_requests: cli.max_requests,
             max_rate: cli.max_rate,

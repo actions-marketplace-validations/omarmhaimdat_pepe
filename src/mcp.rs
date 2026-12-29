@@ -362,6 +362,8 @@ pub(crate) fn load_flags(argv: &mut Vec<String>, args: &Value) {
         }
     }
     flag(argv, args, "rate", "--rate");
+    flag(argv, args, "distribution", "--distribution");
+    flags(argv, args, "stages", "--stages");
     flag(argv, args, "warmup", "--warmup");
     flag(argv, args, "threads", "--threads");
     flag(argv, args, "timeout", "-t");
@@ -378,6 +380,10 @@ fn request_flags(argv: &mut Vec<String>, args: &Value) {
     switch(argv, args, "no_keepalive", "--disable-keepalive");
     switch(argv, args, "no_redirects", "--disable-redirects");
     switch(argv, args, "no_compression", "--disable-compression");
+    switch(argv, args, "sse", "--sse");
+    flags(argv, args, "assert", "--assert");
+    switch(argv, args, "http2", "--http2");
+    flag(argv, args, "http2_max_streams", "--http2-max-streams");
     flag(argv, args, "user_agent", "--user-agent");
     switch(argv, args, "dry_run", "--dry-run");
     flags(argv, args, "webhook", "--webhook");
@@ -548,6 +554,22 @@ pub fn tools() -> Vec<Value> {
             boolean("A new connection for every request"),
         );
         props.insert(
+            "sse".into(),
+            boolean("Measure Server-Sent Events and streaming responses (TTFE, inter-event latency, events/sec)"),
+        );
+        props.insert(
+            "assert".into(),
+            strings("Response body assertions ('contains:ok', 'regex:...', 'json:$.status == ok')"),
+        );
+        props.insert(
+            "http2".into(),
+            boolean("Send requests over HTTP/2 (ALPN over TLS, h2c over HTTP)"),
+        );
+        props.insert(
+            "http2_max_streams".into(),
+            integer("Maximum concurrent HTTP/2 streams per connection (100)"),
+        );
+        props.insert(
             "no_redirects".into(),
             boolean("Take a redirect as the answer rather than follow it"),
         );
@@ -592,6 +614,16 @@ pub fn tools() -> Vec<Value> {
         );
         props.insert("rate".into(), number("Start this many requests a second, spread evenly; concurrency is then the most in flight"));
         props.insert(
+            "distribution".into(),
+            string("Arrival spacing under rate: 'uniform' (default) or 'poisson'"),
+        );
+        props.insert(
+            "stages".into(),
+            strings(
+                "Multi-stage profile entries, e.g. '30s:50,2m:50,30s:200' or '30s:100/s,1m:500/s'",
+            ),
+        );
+        props.insert(
             "warmup".into(),
             string("Send for this long before measuring: '5s'"),
         );
@@ -619,9 +651,9 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "ping",
-            "description": "Ping URLs over HTTP: a request every interval to each target, each split into DNS, connect, TLS, first byte and download, with loss, jitter, percentiles, the TLS session, the certificate's expiry, and findings that say what to look at. Five pings by default.",
+            "description": "Ping hosts with ICMP, as ping does, or URLs over HTTP: a request every interval to each URL, each split into DNS, connect, TLS, first byte and download, with loss, jitter, percentiles, the TLS session, the certificate's expiry, and findings that say what to look at. Five pings by default.",
             "inputSchema": schema(&["targets"], &|p| {
-                p.insert("targets".into(), strings("URLs or hosts; several are reported apart"));
+                p.insert("targets".into(), strings("URLs (HTTP, with the phases), or hosts alone (an ICMP echo); several are reported apart"));
                 p.insert("count".into(), integer("Pings per target (5)"));
                 p.insert("duration".into(), string("Ping for this long instead: '30s'"));
                 p.insert("every".into(), string("Time between pings: '1s', '200ms'"));
@@ -651,7 +683,7 @@ pub fn tools() -> Vec<Value> {
             "name": "api",
             "description": "Load-test the endpoints of an OpenAPI 3 or Swagger 2 spec, picked by tag or pattern; the report has an entry per endpoint.",
             "inputSchema": schema(&["spec"], &|p| {
-                p.insert("spec".into(), string("The spec: a file path or a URL"));
+                p.insert("spec".into(), string("The spec: a file path, a URL, or the app's base URL to look for it under"));
                 p.insert("server".into(), string("Send here instead of the spec's server"));
                 p.insert("auth".into(), strings("Credentials: 'bearer:TOKEN', 'basic:USER:PASSWORD', 'apikey:VALUE', 'header:NAME=VALUE', 'query:NAME=VALUE'"));
                 p.insert("all".into(), boolean("Run every endpoint that has the values it needs"));
@@ -715,7 +747,7 @@ pub fn tools() -> Vec<Value> {
         let name = tool["name"].as_str().unwrap_or("").to_string();
         let title = match name.as_str() {
             "run" => "Load-test a URL",
-            "ping" => "Ping URLs over HTTP",
+            "ping" => "Ping hosts or URLs",
             "ramp" => "Find a URL's capacity",
             "api" => "Load-test an OpenAPI spec",
             "flow" => "Run a request flow",
